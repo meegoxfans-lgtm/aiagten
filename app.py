@@ -23,11 +23,24 @@ from validators import validate_message_text, validate_file
 from thread_state import thread_store, session_store
 from routers import kb as kb_router
 from routers import tts as tts_router
+from routers import harness as harness_router
+from harness import start_worker, stop_worker
+from contextlib import asynccontextmanager
 
-app = FastAPI(title="Code Assistant", version="0.1.0")
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    await start_worker()
+    try:
+        yield
+    finally:
+        await stop_worker()
+
+
+app = FastAPI(title="Code Assistant", version="0.1.0", lifespan=lifespan)
 
 app.include_router(kb_router.router)
 app.include_router(tts_router.router)
+app.include_router(harness_router.router)
 
 # 静态文件 - React 构建产物优先，旧版静态文件作为回退
 dist_dir = os.path.join(os.path.dirname(__file__), "static", "dist")
@@ -58,6 +71,15 @@ def get_client_ip(request: Request) -> str:
     if ip:
         return ip
     return "127.0.0.1"
+
+
+@app.get("/harness")
+async def harness_page():
+    """Agent Harness 事件调度工作台"""
+    harness_path = os.path.join(static_dir, "harness.html")
+    if os.path.isfile(harness_path):
+        return FileResponse(harness_path, headers={"Cache-Control": "no-cache, no-store, must-revalidate"})
+    return JSONResponse({"error": "harness.html not found"}, status_code=404)
 
 
 @app.get("/")

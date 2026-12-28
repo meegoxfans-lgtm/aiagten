@@ -76,6 +76,14 @@ python app.py
 
 打开 http://localhost:8000 即可使用。
 
+### Personal Agent / Harness 原型
+
+Phase 1 多模态信号回放：统一信号 API 为 `POST /api/harness/signals`，字段含 `source`、`modality`、`event_type`、`content`、结构化 `payload`、优先级和发生时间。支持文本办公通知、PA 设备 `system` 遥测，以及音频/图像/视频硬件信号元数据；当前硬件适配通过标准合成回放模拟输入，不宣称已连接真实设备。运行 `python harness_replay.py` 可输出固定合成基准 JSON；覆盖日常低频、群聊风暴、重复通知、紧急插队、摄像头图像、眼镜视频和音频模拟信号。基线对每条到达信号单独调用处理器，不去重、不合批；默认 mock，不消耗模型预算。设置 `HARNESS_USE_LLM=1` 且运行 `python harness_replay.py --live-model` 才会逐条调用已配置模型，启动前检查每日剩余预算，不足时拒绝运行。可用 `--output data/replay-baseline.json` 保存结果。
+
+访问 `http://localhost:8000/harness`，使用个人 Wiki（人物、项目、话题、会议）和待跟进事项工作台。记忆页面可编辑、确认、搜索、删除并记录来源；事项可关联记忆、设置到期时间、完成或延后，到期后生成站内提醒。事件支持去重、等待窗口合并、优先级调度与运行记录。
+
+处理事件时，系统会结合事件优先级、文本中的紧急/截止/跟进表达和已确认记忆，做出可解释的三分类：`tell_now`（立即提醒）、`follow_up`（稍后跟进，自动创建次日事项）和 `silent`（保持安静）。每次决策会记录理由与匹配的记忆，工作台的「事件与运行」页可查看。处理还会提取人物、项目和潜在跟进事项作为“候选项”，必须由用户确认后才写入 Wiki 或正式事项，也可以直接忽略。当前决策器和候选提取是本地规则版，不消耗模型调用；模型摘要仍可通过 `HARNESS_USE_LLM=1` 开启。每日调用预算由 `HARNESS_DAILY_CALL_BUDGET` 控制，合并窗口由 `HARNESS_BATCH_WINDOW_SECONDS` 控制，数据保存在 `HARNESS_DB_PATH` 指定的 SQLite 文件中。工作台还支持后台长任务：从「后台任务」页提交任务后立即返回前台，多个任务并行运行并持续显示进度、当前步骤、停止按钮和完成结果卡片。当前执行器是本地演示版，后续可将具体任务接到模型、检索和外部工具。该试验页为独立静态页面，不需要重新构建 React 前端。
+
 ### 前端构建（修改 frontend/src 后必做）
 
 页面由 React 构建产物 `static/dist` 提供，仓库已包含一份可直接运行的构建结果。

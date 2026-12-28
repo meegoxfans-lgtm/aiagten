@@ -11,6 +11,7 @@ import KbQA from './components/KbQA'
 import VoiceChat from './components/VoiceChat'
 import RagEval from './components/RagEval'
 import ReasoningTrace from './components/ReasoningTrace'
+import Harness from './components/Harness'
 import { useChat } from './hooks/useChat'
 import { useConversations } from './hooks/useConversations'
 import { useInputHistory } from './hooks/useInputHistory'
@@ -245,6 +246,10 @@ export default function App() {
                 ) : view === 'rageval' ? (
                     <div className="flex-1 overflow-hidden rageval-view-container">
                         <ErrorBoundary><RagEval sessionId={conversations.sessionId} /></ErrorBoundary>
+                    </div>
+                ) : view === 'harness' ? (
+                    <div className="flex-1 overflow-auto harness-view-container">
+                        <ErrorBoundary><Harness /></ErrorBoundary>
                     </div>
                 ) : (
                     <>

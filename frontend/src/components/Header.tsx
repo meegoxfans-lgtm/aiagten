@@ -1,6 +1,6 @@
 import React from 'react'
 
-export type View = 'chat' | 'trace' | 'kb' | 'kbqa' | 'voice' | 'rageval'
+export type View = 'chat' | 'trace' | 'kb' | 'kbqa' | 'voice' | 'rageval' | 'harness'
 
 interface Props {
     mode: string
@@ -18,6 +18,7 @@ const VIEW_TABS: { id: View; label: string; hint: string }[] = [
     { id: 'kbqa', label: '库问答', hint: '知识库问答 · 只答库内内容' },
     { id: 'voice', label: '语音', hint: '实时语音识别 + TTS 合成' },
     { id: 'rageval', label: 'RAG评估', hint: 'RAG 三元组评估 · 检索/忠实度/答案相关性' },
+    { id: 'harness', label: 'Harness', hint: '事件合并、优先级调度与模型调用预算' },
 ]
 
 type ThemePref = 'auto' | 'light' | 'dark'
@@ -82,6 +83,8 @@ const Header: React.FC<Props> = ({ mode, onSetMode, hasMessages, onRegenerate, v
         ? '语音聊天 · 实时识别 + TTS 合成'
         : view === 'rageval'
         ? 'RAG 评估 · LLM-as-judge 三维评分（上下文相关性 / 忠实度 / 答案相关性）'
+        : view === 'harness'
+        ? 'Agent Harness · 事件接入、合并调度与成本控制'
         : mode === 'utility-skill' ? '实用工具模式' : '文件与天气模式'
     return (
         <header className="header flex shrink-0 items-center justify-between px-3 py-2 relative z-10 sm:px-4 sm:py-3">
