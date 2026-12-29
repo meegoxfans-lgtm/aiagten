@@ -344,7 +344,7 @@ const ChatBody: React.FC<Props> = ({ messages, isStreaming, streamingText, strea
 
     const { scrollContainerRef, showScrollToBottom, bottomSpacing, scrollToBottom } = useChatAutoScroll({
         isActive: isStreaming,
-        dependency: messages.length + streamingText.length + streamingBlocks.length,
+        dependency: messages.length + streamingBlocks.length,
     })
 
     // ─── 提问 → 消息下标映射（大纲跳转 / 高亮用）──────────
