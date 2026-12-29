@@ -28,6 +28,7 @@ import os
 import sqlite3
 import time
 import uuid
+import threading
 from contextlib import contextmanager
 from typing import Any, Iterator
 
@@ -47,6 +48,8 @@ HEARTBEAT_TIMEOUT_SECONDS = _env_float("TASK_HEARTBEAT_TIMEOUT_SECONDS", 30, 3)
 POLL_SECONDS = _env_float("TASK_POLL_SECONDS", 1, 0.05)
 WORKER_STALE_SECONDS = _env_float("TASK_WORKER_STALE_SECONDS", 15, 3)
 DEFAULT_MAX_ATTEMPTS = 3
+_SCHEMA_READY_PATH: str | None = None
+_SCHEMA_LOCK = threading.Lock()
 
 STATUS_PENDING = "PENDING"
 STATUS_RUNNING = "RUNNING"
@@ -125,8 +128,16 @@ def _connect() -> sqlite3.Connection:
 
 
 def init_db() -> None:
-    with _connect() as conn:
-        conn.executescript(_SCHEMA)
+    global _SCHEMA_READY_PATH
+    schema_path = os.path.abspath(DB_PATH)
+    if _SCHEMA_READY_PATH == schema_path:
+        return
+    with _SCHEMA_LOCK:
+        if _SCHEMA_READY_PATH == schema_path:
+            return
+        with _connect() as conn:
+            conn.executescript(_SCHEMA)
+        _SCHEMA_READY_PATH = schema_path
 
 
 def database_path() -> str:

@@ -4,6 +4,7 @@ import asyncio
 import functools
 import os
 import sqlite3
+import threading
 import time
 import uuid
 from contextvars import ContextVar
@@ -124,6 +125,24 @@ def _get_model_semaphore() -> asyncio.Semaphore:
     return _model_semaphore
 
 
+_GATE_SCHEMA_READY_PATH: str | None = None
+_GATE_SCHEMA_LOCK = threading.Lock()
+
+
+def _ensure_gate_schema(conn: sqlite3.Connection) -> None:
+    global _GATE_SCHEMA_READY_PATH
+    path = os.path.abspath(MODEL_GATE_DB_PATH)
+    if _GATE_SCHEMA_READY_PATH == path:
+        return
+    with _GATE_SCHEMA_LOCK:
+        if _GATE_SCHEMA_READY_PATH == path:
+            return
+        conn.execute("CREATE TABLE IF NOT EXISTS model_gate_slots (slot_id TEXT PRIMARY KEY, expires_at REAL NOT NULL)")
+        conn.execute("CREATE TABLE IF NOT EXISTS model_gate_waiters (queue_position INTEGER PRIMARY KEY AUTOINCREMENT, waiter_id TEXT UNIQUE NOT NULL, expires_at REAL NOT NULL)")
+        conn.execute("CREATE TABLE IF NOT EXISTS model_gate_config (singleton INTEGER PRIMARY KEY CHECK(singleton=1), capacity INTEGER NOT NULL)")
+        _GATE_SCHEMA_READY_PATH = path
+
+
 def _retry_sqlite_busy(func):
     @functools.wraps(func)
     def wrapped(*args, **kwargs):
@@ -151,9 +170,7 @@ def _try_acquire_model_slot(slot_id: str, waiter_id: str, deadline: float) -> bo
     try:
         conn.execute("PRAGMA busy_timeout=10000")
         conn.execute("BEGIN IMMEDIATE")
-        conn.execute("CREATE TABLE IF NOT EXISTS model_gate_slots (slot_id TEXT PRIMARY KEY, expires_at REAL NOT NULL)")
-        conn.execute("CREATE TABLE IF NOT EXISTS model_gate_waiters (queue_position INTEGER PRIMARY KEY AUTOINCREMENT, waiter_id TEXT UNIQUE NOT NULL, expires_at REAL NOT NULL)")
-        conn.execute("CREATE TABLE IF NOT EXISTS model_gate_config (singleton INTEGER PRIMARY KEY CHECK(singleton=1), capacity INTEGER NOT NULL)")
+        _ensure_gate_schema(conn)
         config = conn.execute("SELECT capacity FROM model_gate_config WHERE singleton=1").fetchone()
         if config is None:
             conn.execute("INSERT INTO model_gate_config(singleton,capacity) VALUES(1,?)", (MODEL_MAX_CONCURRENCY,))
@@ -186,7 +203,7 @@ def _join_model_wait_queue(waiter_id: str) -> None:
     try:
         conn.execute("PRAGMA busy_timeout=10000")
         conn.execute("BEGIN IMMEDIATE")
-        conn.execute("CREATE TABLE IF NOT EXISTS model_gate_waiters (queue_position INTEGER PRIMARY KEY AUTOINCREMENT, waiter_id TEXT UNIQUE NOT NULL, expires_at REAL NOT NULL)")
+        _ensure_gate_schema(conn)
         conn.execute("INSERT OR IGNORE INTO model_gate_waiters(waiter_id,expires_at) VALUES(?,?)", (waiter_id, time.time() + MODEL_GATE_LEASE_SECONDS * 2))
         conn.commit()
     finally:

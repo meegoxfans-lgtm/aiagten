@@ -8,6 +8,7 @@ import os
 import re
 import sqlite3
 import time
+import threading
 import uuid
 from pathlib import Path
 from typing import Any
@@ -30,17 +31,28 @@ def _env_int(name: str, default: int, minimum: int = 0) -> int:
     return max(minimum, value)
 
 
+def _env_float(name: str, default: float, minimum: float = 0.0) -> float:
+    try:
+        value = float(os.getenv(name, str(default)))
+    except (TypeError, ValueError):
+        value = default
+    return max(minimum, value)
+
+
 DB_PATH = os.getenv("HARNESS_DB_PATH", os.path.join(os.path.dirname(__file__), "data", "harness.sqlite3"))
 BATCH_WINDOW_SECONDS = _env_int("HARNESS_BATCH_WINDOW_SECONDS", 12, 2)
 DAILY_CALL_BUDGET = _env_int("HARNESS_DAILY_CALL_BUDGET", 20)
 MAX_QUEUED_EVENTS = _env_int("HARNESS_MAX_QUEUED_EVENTS", 1000, 1)
 PROCESSING_TIMEOUT_SECONDS = _env_int("HARNESS_PROCESSING_TIMEOUT_SECONDS", 900, 60)
+WATCH_POLL_SECONDS = _env_float("HARNESS_WATCH_POLL_SECONDS", 2.0, 1.0)
 MAX_BATCH_EVENTS = 20
 SSE_HEARTBEAT_SECONDS = _env_int("HARNESS_SSE_HEARTBEAT_SECONDS", 15, 5)
 _event_processing_lock: asyncio.Lock | None = None
 _worker: asyncio.Task | None = None
 _signal_windows: dict[tuple[str, str], list[float]] = {}
 _stream_subscribers: set[asyncio.Queue[dict[str, Any]]] = set()
+_SCHEMA_READY_PATH: str | None = None
+_SCHEMA_LOCK = threading.Lock()
 
 
 async def _publish_stream(kind: str, data: dict[str, Any]) -> None:
@@ -85,13 +97,20 @@ def _file_snapshot(path: str, recursive: bool = False) -> dict[str, Any]:
 
 
 def _connect() -> sqlite3.Connection:
+    global _SCHEMA_READY_PATH
+    schema_path = str(Path(DB_PATH).resolve())
     Path(DB_PATH).parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(DB_PATH, timeout=5)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA busy_timeout=5000")
     conn.execute("PRAGMA foreign_keys=ON")
-    conn.executescript("""
+    if _SCHEMA_READY_PATH == schema_path:
+        return conn
+    with _SCHEMA_LOCK:
+        if _SCHEMA_READY_PATH == schema_path:
+            return conn
+        conn.executescript("""
     CREATE TABLE IF NOT EXISTS harness_events (
       id TEXT PRIMARY KEY, source TEXT NOT NULL, session_id TEXT NOT NULL DEFAULT '', content TEXT NOT NULL,
       priority INTEGER NOT NULL, fingerprint TEXT NOT NULL, status TEXT NOT NULL,
@@ -193,6 +212,7 @@ def _connect() -> sqlite3.Connection:
     output_columns = {row["name"] for row in conn.execute("PRAGMA table_info(harness_proactive_outputs)").fetchall()}
     if "delivered_at" not in output_columns:
         conn.execute("ALTER TABLE harness_proactive_outputs ADD COLUMN delivered_at REAL")
+    _SCHEMA_READY_PATH = schema_path
     return conn
 
 
@@ -681,7 +701,7 @@ async def add_signal(payload: SignalInput) -> dict[str, Any]:
     now = time.time()
     content = f"[{modality}/{payload.event_type}] {payload.content.strip()}"
     urgent = _is_urgent_signal(content, payload.priority)
-    event = add_event(EventInput(source=source, session_id=payload.session_id, content=content, priority=payload.priority, event_id=event_id))
+    event = await add_event(EventInput(source=source, session_id=payload.session_id, content=content, priority=payload.priority, event_id=event_id))
     if not event.get("accepted"):
         return {**event, "signalStored": False}
     try:
@@ -699,10 +719,6 @@ async def add_signal(payload: SignalInput) -> dict[str, Any]:
         key = (source.casefold(), payload.session_id.strip())
         _signal_windows.setdefault(key, []).append(now)
         await _publish_stream("signal_received", {"event_id": event_id, "source": source, "session_id": payload.session_id.strip(), "urgent": False})
-    try:
-        await asyncio.to_thread(task_queue.publish_system_event, "signal_received", "harness", event_id, {"event_id": event_id, "source": source, "session_id": payload.session_id.strip(), "urgent": urgent})
-    except Exception:
-        pass
     return {**event, "signalStored": True, "schemaVersion": 1, "urgent": urgent, "readyAfterSeconds": 0 if urgent else BATCH_WINDOW_SECONDS}
 
 
@@ -716,7 +732,7 @@ async def events_stream(request: Request, after: str | None = None) -> Streaming
     _stream_subscribers.add(queue)
     async def stream():
         last_heartbeat = time.monotonic()
-        task_queue.init_db()
+        await asyncio.to_thread(task_queue.init_db)
         recent = await asyncio.to_thread(task_queue.events_after, 0, 1)
         cursor = max(0, int(recent[0]["seq"]) - 1) if after is None and recent else (int(after) if after and after.isdigit() else 0)
         try:
@@ -1256,16 +1272,20 @@ async def process_events(force: bool = False, event_ids: list[str] | None = None
 
 
 async def _worker_loop() -> None:
+    last_watch_poll = 0.0
     while True:
         try:
-            _poll_watch_paths()
+            now = time.monotonic()
+            if now - last_watch_poll >= WATCH_POLL_SECONDS:
+                await asyncio.to_thread(_poll_watch_paths)
+                last_watch_poll = now
             processed = await process_events()
             with _connect() as conn:
                 reminders = _send_due_reminders(conn)
-            if processed.get("processed") or reminders:
-                await _publish_stream("worker_progress", {"processed": processed, "reminders": reminders})
                 pending_feedback = conn.execute("SELECT COUNT(*) FROM harness_proactive_outputs WHERE reviewed_at IS NOT NULL").fetchone()[0]
                 latest_learning = conn.execute("SELECT created_at FROM harness_learning_runs ORDER BY created_at DESC LIMIT 1").fetchone()
+            if processed.get("processed") or reminders:
+                await _publish_stream("worker_progress", {"processed": processed, "reminders": reminders})
             if pending_feedback and (not latest_learning or time.time() - latest_learning["created_at"] >= 86400):
                 await run_daily_rule_learning()
         except asyncio.CancelledError:
