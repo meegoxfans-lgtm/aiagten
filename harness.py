@@ -1231,6 +1231,7 @@ async def _process_events_unlocked(force: bool = False, event_ids: list[str] | N
     finished, run_id = time.time(), str(uuid.uuid4())
     highest, input_chars = max(r["priority"] for r in rows), sum(len(r["content"]) for r in rows)
     decisions: list[dict[str, Any]] = []
+    candidate_notifications: list[dict[str, Any]] = []
     with _connect() as conn:
         conn.execute("INSERT INTO harness_runs VALUES(?,?,?,?,?,?,?,?,?)", (run_id,json.dumps([r["id"] for r in rows],ensure_ascii=False),len(rows),highest,status_value,result,calls,input_chars,finished))
         conn.execute(f"UPDATE harness_events SET status=?,processed_at=?,result=?,call_mode=? WHERE id IN ({placeholders})", (status_value,finished,result,mode,*[r["id"] for r in rows]))
@@ -1243,7 +1244,7 @@ async def _process_events_unlocked(force: bool = False, event_ids: list[str] | N
             conn.execute("INSERT INTO harness_decisions(id,run_id,event_id,action,reason,memory_ids,created_at) VALUES(?,?,?,?,?,?,?)",
                          (str(uuid.uuid4()), run_id, event["id"], decision["action"], decision["reason"], json.dumps(decision["memory_ids"], ensure_ascii=False), finished))
             if candidate_count:
-                await _publish_stream("candidates_ready", {"event_id": event["id"], "count": candidate_count})
+                candidate_notifications.append({"event_id": event["id"], "count": candidate_count})
             if decision["action"] == "tell_now":
                 item_id = str(uuid.uuid4())
                 conn.execute("INSERT INTO followup_items(id,title,details,due_at,priority,status,memory_id,source_event_id,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
@@ -1254,6 +1255,8 @@ async def _process_events_unlocked(force: bool = False, event_ids: list[str] | N
                 conn.execute("INSERT INTO followup_items(id,title,details,due_at,priority,status,memory_id,source_event_id,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
                              (item_id, "跟进：" + event["content"][:120], decision["reason"], finished + 86400, event["priority"], "open", decision["memory_ids"][0] if decision["memory_ids"] else None, event["id"], finished, finished))
     outcome = {"processed": True, "runId": run_id, "eventCount": len(rows), "priority": highest, "modelCalls": calls, "mode": mode, "decisions": decisions}
+    for notification in candidate_notifications:
+        await _publish_stream("candidates_ready", notification)
     await _publish_stream("batch_processed", {"run_id": run_id, "event_ids": [r["id"] for r in rows], "outcome": outcome})
     for decision in decisions:
         if decision["action"] == "tell_now":
