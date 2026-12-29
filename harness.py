@@ -12,8 +12,12 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
+
+import broker
+import task_queue
 
 router = APIRouter(prefix="/api/harness", tags=["Personal Agent"])
 
@@ -32,9 +36,23 @@ DAILY_CALL_BUDGET = _env_int("HARNESS_DAILY_CALL_BUDGET", 20)
 MAX_QUEUED_EVENTS = _env_int("HARNESS_MAX_QUEUED_EVENTS", 1000, 1)
 PROCESSING_TIMEOUT_SECONDS = _env_int("HARNESS_PROCESSING_TIMEOUT_SECONDS", 900, 60)
 MAX_BATCH_EVENTS = 20
+SSE_HEARTBEAT_SECONDS = _env_int("HARNESS_SSE_HEARTBEAT_SECONDS", 15, 5)
 _event_processing_lock: asyncio.Lock | None = None
 _worker: asyncio.Task | None = None
-_task_workers: dict[str, asyncio.Task] = {}
+_signal_windows: dict[tuple[str, str], list[float]] = {}
+_stream_subscribers: set[asyncio.Queue[dict[str, Any]]] = set()
+
+
+async def _publish_stream(kind: str, data: dict[str, Any]) -> None:
+    event = {"id": str(uuid.uuid4()), "kind": kind, "created_at": time.time(), **data}
+    stale: list[asyncio.Queue[dict[str, Any]]] = []
+    for queue in tuple(_stream_subscribers):
+        try:
+            queue.put_nowait(event)
+        except asyncio.QueueFull:
+            stale.append(queue)
+    for queue in stale:
+        _stream_subscribers.discard(queue)
 
 
 def _file_snapshot(path: str, recursive: bool = False) -> dict[str, Any]:
@@ -70,7 +88,7 @@ def _connect() -> sqlite3.Connection:
     conn.execute("PRAGMA foreign_keys=ON")
     conn.executescript("""
     CREATE TABLE IF NOT EXISTS harness_events (
-      id TEXT PRIMARY KEY, source TEXT NOT NULL, content TEXT NOT NULL,
+      id TEXT PRIMARY KEY, source TEXT NOT NULL, session_id TEXT NOT NULL DEFAULT '', content TEXT NOT NULL,
       priority INTEGER NOT NULL, fingerprint TEXT NOT NULL, status TEXT NOT NULL,
       created_at REAL NOT NULL, processing_at REAL, processed_at REAL, result TEXT, call_mode TEXT DEFAULT ''
     );
@@ -165,6 +183,8 @@ def _connect() -> sqlite3.Connection:
     columns = {row["name"] for row in conn.execute("PRAGMA table_info(harness_events)").fetchall()}
     if "processing_at" not in columns:
         conn.execute("ALTER TABLE harness_events ADD COLUMN processing_at REAL")
+    if "session_id" not in columns:
+        conn.execute("ALTER TABLE harness_events ADD COLUMN session_id TEXT NOT NULL DEFAULT ''")
     output_columns = {row["name"] for row in conn.execute("PRAGMA table_info(harness_proactive_outputs)").fetchall()}
     if "delivered_at" not in output_columns:
         conn.execute("ALTER TABLE harness_proactive_outputs ADD COLUMN delivered_at REAL")
@@ -173,6 +193,7 @@ def _connect() -> sqlite3.Connection:
 
 class EventInput(BaseModel):
     source: str = Field(default="chat", min_length=1, max_length=40)
+    session_id: str = Field(default="", max_length=120)
     content: str = Field(min_length=1, max_length=12000)
     priority: int = Field(default=2, ge=1, le=3)
     event_id: str | None = Field(default=None, max_length=120)
@@ -190,6 +211,7 @@ class WatchPathInput(BaseModel):
 
 class SignalInput(BaseModel):
     source: str = Field(min_length=1, max_length=40)
+    session_id: str = Field(default="", max_length=120)
     modality: str = Field(pattern="^(text|audio|image|video|telemetry|system)$")
     event_type: str = Field(default="notification", min_length=1, max_length=60)
     content: str = Field(min_length=1, max_length=12000)
@@ -284,6 +306,12 @@ def _dicts(rows: list[sqlite3.Row]) -> list[dict[str, Any]]:
 def _fingerprint(source: str, content: str) -> str:
     normalized = " ".join(content.casefold().split())
     return hashlib.sha256(f"{source.casefold()}\0{normalized}".encode()).hexdigest()
+
+
+def _is_urgent_signal(content: str, priority: int) -> bool:
+    urgent_words = ("立即", "马上", "紧急", "尽快", "现在处理", "今天必须", "故障", "逾期", "urgent", "asap")
+    lowered = content.casefold()
+    return priority >= 3 or any(word.casefold() in lowered for word in urgent_words)
 
 
 def _daily_calls(conn: sqlite3.Connection) -> int:
@@ -488,20 +516,25 @@ def _decide_event(conn: sqlite3.Connection, event: dict[str, Any]) -> dict[str, 
     return {"action": action, "reason": reason, "memory_ids": memory_ids, "rule_id": rule["id"] if rule else None}
 
 
-def _extract_candidates(conn: sqlite3.Connection, event: dict[str, Any], decision: dict[str, Any], created_at: float) -> None:
+def _extract_candidates(conn: sqlite3.Connection, event: dict[str, Any], decision: dict[str, Any], created_at: float) -> int:
     """Create reviewable candidates; nothing enters Wiki until the user confirms."""
     content = event["content"].strip()
+    created = 0
     person_match = next((part for part in content.replace("，", " ").replace("。", " ").split() if any(mark in part for mark in ("老师", "同学", "客户", "经理", "医生"))), None)
     if person_match:
         conn.execute("INSERT INTO harness_candidates(id,event_id,kind,title,summary,details,priority,created_at) VALUES(?,?,?,?,?,?,?,?)",
                      (str(uuid.uuid4()), event["id"], "person", person_match[:80], "从事件中识别到的人物，待确认后写入 Wiki。", content, event["priority"], created_at))
+        created += 1
     if any(word in content for word in ("项目", "申请", "课程", "装修", "旅行")):
         title = next((part for part in content.replace("，", " ").replace("。", " ").split() if any(mark in part for mark in ("项目", "申请", "课程", "装修", "旅行"))), "相关事项")
         conn.execute("INSERT INTO harness_candidates(id,event_id,kind,title,summary,details,priority,created_at) VALUES(?,?,?,?,?,?,?,?)",
                      (str(uuid.uuid4()), event["id"], "project", title[:80], "从事件中识别到的项目背景，待确认后写入 Wiki。", content, event["priority"], created_at))
+        created += 1
     if decision["action"] in ("tell_now", "follow_up"):
         conn.execute("INSERT INTO harness_candidates(id,event_id,kind,title,summary,details,due_at,priority,created_at) VALUES(?,?,?,?,?,?,?,?,?)",
                      (str(uuid.uuid4()), event["id"], "followup", content[:120], "从事件中识别到的潜在跟进事项，确认后才会建立正式待办。", decision["reason"], (created_at if decision["action"] == "tell_now" else created_at + 86400), event["priority"], created_at))
+        created += 1
+    return created
 
 
 def _send_due_reminders(conn: sqlite3.Connection, now: float | None = None) -> int:
@@ -513,7 +546,7 @@ def _send_due_reminders(conn: sqlite3.Connection, now: float | None = None) -> i
         conn.execute("INSERT INTO harness_notifications(id,item_id,title,message,created_at) VALUES(?,?,?,?,?)",
                      (notification_id, item["id"], "跟进提醒", message, current))
         proactive_id = str(uuid.uuid4())
-        conn.execute("INSERT INTO harness_proactive_outputs(id,event_id,action,content,created_at,delivered_at) VALUES(?,?,?,?,?,?)",
+        conn.execute("INSERT OR IGNORE INTO harness_proactive_outputs(id,event_id,action,content,created_at,delivered_at) VALUES(?,?,?,?,?,?)",
                      (proactive_id,item["source_event_id"],"tell_now",message,current,current))
         conn.execute("UPDATE followup_items SET reminder_sent_at=?,updated_at=? WHERE id=?", (current,current,item["id"]))
     return len(due)
@@ -526,19 +559,20 @@ def status() -> dict[str, Any]:
         queued = conn.execute("SELECT COUNT(*) AS n FROM harness_events WHERE status='queued'").fetchone()["n"]
         stale_before = time.time() - PROCESSING_TIMEOUT_SECONDS
         conn.execute("UPDATE harness_events SET status='queued',processing_at=NULL WHERE status='processing' AND processed_at IS NULL AND processing_at<?", (stale_before,))
-        recent = conn.execute("SELECT id,source,content,priority,status,created_at,processed_at,result,call_mode FROM harness_events ORDER BY created_at DESC LIMIT 30").fetchall()
+        recent = conn.execute("SELECT id,source,session_id,content,priority,status,created_at,processed_at,result,call_mode FROM harness_events ORDER BY created_at DESC LIMIT 30").fetchall()
         runs = conn.execute("SELECT id,event_count,priority,status,result,model_calls,input_chars,created_at FROM harness_runs ORDER BY created_at DESC LIMIT 20").fetchall()
         open_items = conn.execute("SELECT f.*,m.title AS memory_title FROM followup_items f LEFT JOIN memory_entries m ON m.id=f.memory_id ORDER BY CASE WHEN f.status='open' THEN 0 ELSE 1 END, f.due_at IS NULL, f.due_at ASC, f.updated_at DESC LIMIT 100").fetchall()
         memories = conn.execute("SELECT * FROM memory_entries ORDER BY updated_at DESC LIMIT 100").fetchall()
         notifications = conn.execute("SELECT * FROM harness_notifications ORDER BY created_at DESC LIMIT 30").fetchall()
         decisions = conn.execute("SELECT * FROM harness_decisions ORDER BY created_at DESC LIMIT 50").fetchall()
         candidates = conn.execute("SELECT c.*,e.source AS event_source,e.content AS event_content FROM harness_candidates c LEFT JOIN harness_events e ON e.id=c.event_id WHERE c.status='pending' ORDER BY c.created_at DESC LIMIT 50").fetchall()
-        tasks = conn.execute("SELECT * FROM harness_tasks ORDER BY created_at DESC LIMIT 50").fetchall()
-        task_updates = conn.execute("SELECT * FROM harness_task_updates ORDER BY created_at DESC LIMIT 100").fetchall()
+        tasks = [_harness_task_view(task) for task in task_queue.list_tasks(kind_prefix="harness:", limit=50)]
+        task_updates = task_queue.recent_events(limit=100, kind_prefix="harness:")
         watch_paths = conn.execute("SELECT * FROM harness_watch_paths ORDER BY created_at DESC").fetchall()
         guideline_version, guideline_rules, guideline_clues = _latest_guideline(conn)
         return {"queued": queued, "dailyCalls": _daily_calls(conn), "dailyBudget": DAILY_CALL_BUDGET,
                 "windowSeconds": BATCH_WINDOW_SECONDS, "queueLimit": MAX_QUEUED_EVENTS, "modelConfigured": bool(os.getenv("DEEPSEEK_API_KEY")),
+                "stream": {"enabled": True, "heartbeatSeconds": SSE_HEARTBEAT_SECONDS},
                 "events": _dicts(recent), "runs": _dicts(runs), "items": _dicts(open_items),
                 "memories": _dicts(memories), "notifications": _dicts(notifications), "decisions": _dicts(decisions), "candidates": _dicts(candidates), "tasks": _dicts(tasks), "taskUpdates": _dicts(task_updates),
                 "rules": [{**dict(row), "keywords": json.loads(row["keywords_json"] or "[]"), "sources": json.loads(row["sources_json"] or "[]")} for row in conn.execute("SELECT * FROM harness_rules ORDER BY updated_at DESC LIMIT 100").fetchall()],
@@ -606,7 +640,9 @@ def _poll_watch_paths() -> int:
 def add_event(payload: EventInput) -> dict[str, Any]:
     now = time.time()
     event_id = payload.event_id or str(uuid.uuid4())
-    fp = _fingerprint(payload.source, payload.content)
+    source = payload.source.strip()
+    session_id = payload.session_id.strip()
+    fp = _fingerprint(source, payload.content)
     with _connect() as conn:
         conn.execute("BEGIN IMMEDIATE")
         duplicate = conn.execute("SELECT id FROM harness_events WHERE fingerprint=? AND created_at>? AND status IN ('queued','processing','processed') ORDER BY created_at DESC LIMIT 1", (fp, now - 86400)).fetchone()
@@ -616,7 +652,7 @@ def add_event(payload: EventInput) -> dict[str, Any]:
         if queued >= MAX_QUEUED_EVENTS:
             raise HTTPException(429, {"code": "event_queue_full", "message": "事件队列已满，请稍后重试", "queued": queued, "limit": MAX_QUEUED_EVENTS})
         try:
-            conn.execute("INSERT INTO harness_events(id,source,content,priority,fingerprint,status,created_at) VALUES(?,?,?,?,?,'queued',?)", (event_id,payload.source.strip(),payload.content.strip(),payload.priority,fp,now))
+            conn.execute("INSERT INTO harness_events(id,source,session_id,content,priority,fingerprint,status,created_at) VALUES(?,?,?,?,?,?,'queued',?)", (event_id,source,session_id,payload.content.strip(),payload.priority,fp,now))
         except sqlite3.IntegrityError:
             return {"accepted": False, "duplicate": True, "duplicateOf": event_id}
         count = conn.execute("SELECT COUNT(*) FROM harness_events WHERE status='queued'").fetchone()[0]
@@ -624,7 +660,7 @@ def add_event(payload: EventInput) -> dict[str, Any]:
 
 
 @router.post("/signals")
-def add_signal(payload: SignalInput) -> dict[str, Any]:
+async def add_signal(payload: SignalInput) -> dict[str, Any]:
     modality = payload.modality
     source = payload.source.strip()
     if source.casefold() in {"glasses", "camera", "wearable", "mic", "microphone", "smart_glasses"} and modality not in {"audio", "image", "video"}:
@@ -634,7 +670,8 @@ def add_signal(payload: SignalInput) -> dict[str, Any]:
     event_id = payload.event_id or str(uuid.uuid4())
     now = time.time()
     content = f"[{modality}/{payload.event_type}] {payload.content.strip()}"
-    event = add_event(EventInput(source=source, content=content, priority=payload.priority, event_id=event_id))
+    urgent = _is_urgent_signal(content, payload.priority)
+    event = add_event(EventInput(source=source, session_id=payload.session_id, content=content, priority=payload.priority, event_id=event_id))
     if not event.get("accepted"):
         return {**event, "signalStored": False}
     try:
@@ -645,7 +682,49 @@ def add_signal(payload: SignalInput) -> dict[str, Any]:
         with _connect() as conn:
             conn.execute("UPDATE harness_events SET status='failed',result=? WHERE id=?", ("signal metadata persistence failed", event_id))
         raise
-    return {**event, "signalStored": True, "schemaVersion": 1}
+    if urgent:
+        immediate = await process_events(event_ids=[event_id])
+        await _publish_stream("signal_processed", {"event_id": event_id, "urgent": True, "result": immediate})
+    else:
+        key = (source.casefold(), payload.session_id.strip())
+        _signal_windows.setdefault(key, []).append(now)
+        await _publish_stream("signal_received", {"event_id": event_id, "source": source, "session_id": payload.session_id.strip(), "urgent": False})
+    return {**event, "signalStored": True, "schemaVersion": 1, "urgent": urgent, "readyAfterSeconds": 0 if urgent else BATCH_WINDOW_SECONDS}
+
+
+@router.get("/stream")
+async def harness_stream(request: Request, after: str | None = Query(default=None)) -> StreamingResponse:
+    queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=100)
+    _stream_subscribers.add(queue)
+    async def stream():
+        last_task_ids: set[str] = set()
+        last_heartbeat = time.monotonic()
+        try:
+            yield ": connected\n\n"
+            while True:
+                if await request.is_disconnected():
+                    break
+                try:
+                    event = await asyncio.wait_for(queue.get(), timeout=1)
+                    yield f"id: {event['id']}\ndata: {json.dumps(event, ensure_ascii=False)}\n\n"
+                    continue
+                except asyncio.TimeoutError:
+                    pass
+                task_events = task_queue.recent_events(limit=100, kind_prefix="harness:")
+                for task_event in reversed(task_events):
+                    task_id = str(task_event.get("id", ""))
+                    if task_id and task_id not in last_task_ids:
+                        last_task_ids.add(task_id)
+                        event = {"id": str(uuid.uuid4()), "kind": "task_progress", "created_at": time.time(), "task": task_event}
+                        yield f"id: {event['id']}\ndata: {json.dumps(event, ensure_ascii=False)}\n\n"
+                if len(last_task_ids) > 500:
+                    last_task_ids = set(list(last_task_ids)[-250:])
+                if time.monotonic() - last_heartbeat >= SSE_HEARTBEAT_SECONDS:
+                    last_heartbeat = time.monotonic()
+                    yield ": heartbeat\n\n"
+        finally:
+            _stream_subscribers.discard(queue)
+    return StreamingResponse(stream(), media_type="text/event-stream", headers={"Cache-Control": "no-cache", "Connection": "keep-alive", "X-Accel-Buffering": "no"})
 
 
 @router.post("/proactive/outputs")
@@ -761,17 +840,46 @@ def search_memories(q: str = Query(min_length=1, max_length=300)) -> dict[str, A
         return {"memories": _dicts(rows)}
 
 
-def _task_cancelled(task_id: str) -> bool:
-    with _connect() as conn:
-        row = conn.execute("SELECT cancel_requested FROM harness_tasks WHERE id=?", (task_id,)).fetchone()
-        return not row or bool(row["cancel_requested"])
+_LEGACY_TASK_STATUS = {
+    "PENDING": "queued",
+    "RUNNING": "running",
+    "CANCELLING": "cancelling",
+    "COMPLETED": "completed",
+    "FAILED": "failed",
+    "CANCELLED": "cancelled",
+}
 
 
-def _update_task(task_id: str, progress: int, message: str) -> None:
-    now = time.time()
-    with _connect() as conn:
-        conn.execute("UPDATE harness_tasks SET progress=?,current_step=? WHERE id=?", (progress, message, task_id))
-        conn.execute("INSERT INTO harness_task_updates VALUES(?,?,?,?,?)", (str(uuid.uuid4()), task_id, progress, message, now))
+def _harness_task_view(task: dict[str, Any]) -> dict[str, Any]:
+    """把持久化队列任务投影成旧版 harness_tasks 字段，保持前端与接口兼容。"""
+    status = _LEGACY_TASK_STATUS.get(task["status"], str(task["status"]).lower())
+    result = task.get("result")
+    if isinstance(result, dict):
+        result_text = str(result.get("text", ""))
+    elif result is None:
+        result_text = ""
+    else:
+        result_text = str(result)
+    payload = task.get("payload") or {}
+    return {
+        "id": task["id"],
+        "title": task["title"],
+        "prompt": payload.get("prompt", ""),
+        "task_type": payload.get("task_type", "memory_summary"),
+        "status": status,
+        "progress": task["progress"],
+        "current_step": task["current_step"],
+        "result": result_text,
+        "error": task["error"],
+        "attempts": task["attempts"],
+        "max_attempts": task["max_attempts"],
+        "worker_id": task["worker_id"],
+        "checkpoint": task.get("checkpoint") or {},
+        "created_at": task["created_at"],
+        "started_at": task["started_at"],
+        "finished_at": task["finished_at"],
+        "cancel_requested": int(task["status"] == "CANCELLING"),
+    }
 
 
 def _query_terms(prompt: str) -> list[str]:
@@ -863,58 +971,24 @@ def _build_event_digest(prompt: str, sources: tuple[list[tuple[int, sqlite3.Row]
     return "\n".join(lines)
 
 
-async def _run_background_task(task_id: str, title: str, prompt: str, task_type: str) -> None:
-    try:
-        with _connect() as conn:
-            conn.execute("UPDATE harness_tasks SET status='running',started_at=? WHERE id=?", (time.time(), task_id))
-        _update_task(task_id, 10, "解析任务要求")
-        await asyncio.sleep(0)
-        if _task_cancelled(task_id):
-            with _connect() as conn:
-                conn.execute("UPDATE harness_tasks SET status='cancelled',finished_at=?,current_step=? WHERE id=?", (time.time(), "已停止", task_id))
-            return
-        _update_task(task_id, 35, "检索本地记忆、事件和事项")
-        sources = await asyncio.to_thread(_load_task_sources, prompt)
-        if _task_cancelled(task_id):
-            with _connect() as conn:
-                conn.execute("UPDATE harness_tasks SET status='cancelled',finished_at=?,current_step=? WHERE id=?", (time.time(), "已停止", task_id))
-            return
-        _update_task(task_id, 70, "根据任务类型整理结果")
-        result = await asyncio.to_thread(_build_memory_summary if task_type == "memory_summary" else _build_event_digest, prompt, sources)
-        if _task_cancelled(task_id):
-            with _connect() as conn:
-                conn.execute("UPDATE harness_tasks SET status='cancelled',finished_at=?,current_step=? WHERE id=?", (time.time(), "已停止", task_id))
-            return
-        with _connect() as conn:
-            conn.execute("UPDATE harness_tasks SET status='completed',progress=100,current_step=?,result=?,finished_at=? WHERE id=?", ("已完成", result, time.time(), task_id))
-            conn.execute("INSERT INTO harness_task_updates VALUES(?,?,?,?,?)", (str(uuid.uuid4()), task_id, 100, "结果已生成", time.time()))
-    except Exception as exc:
-        with _connect() as conn:
-            conn.execute("UPDATE harness_tasks SET status='failed',error=?,finished_at=?,current_step=? WHERE id=?", (f"{type(exc).__name__}: {exc}",time.time(),"执行失败",task_id))
-    finally:
-        _task_workers.pop(task_id, None)
-
-
 @router.post("/tasks")
 async def create_background_task(payload: TaskInput) -> dict[str, Any]:
-    task_id, now = str(uuid.uuid4()), time.time()
-    with _connect() as conn:
-        conn.execute("INSERT INTO harness_tasks(id,title,prompt,status,progress,current_step,created_at) VALUES(?,?,?,?,?,?,?)", (task_id,payload.title.strip(),payload.prompt.strip(),"queued",0,"等待后台执行",now))
-    worker = asyncio.create_task(_run_background_task(task_id,payload.title.strip(),payload.prompt.strip(),payload.task_type))
-    _task_workers[task_id] = worker
+    """任务写入持久化队列后立即返回，由独立 Worker 进程执行（服务重启不丢任务）。"""
+    title, prompt = payload.title.strip(), payload.prompt.strip()
+    task_id = await broker.enqueue_task(
+        f"harness:{payload.task_type}",
+        title,
+        {"title": title, "prompt": prompt, "task_type": payload.task_type},
+    )
     return {"ok": True, "taskId": task_id, "status": "queued"}
 
 
 @router.post("/tasks/{task_id}/stop")
 async def stop_background_task(task_id: str) -> dict[str, Any]:
-    with _connect() as conn:
-        row = conn.execute("SELECT status FROM harness_tasks WHERE id=?", (task_id,)).fetchone()
-        if not row:
-            raise HTTPException(404, "后台任务不存在")
-        if row["status"] in ("completed", "failed", "cancelled"):
-            return {"ok": True, "status": row["status"]}
-        conn.execute("UPDATE harness_tasks SET cancel_requested=1,current_step=? WHERE id=?", ("等待停止",task_id))
-    return {"ok": True, "status": "cancelling"}
+    status = task_queue.cancel(task_id)
+    if status is None:
+        raise HTTPException(404, "后台任务不存在")
+    return {"ok": True, "status": _LEGACY_TASK_STATUS.get(status, status.lower())}
 
 
 @router.post("/candidates/{candidate_id}")
@@ -1096,11 +1170,18 @@ async def _learn_feedback_with_model(outputs: list[dict[str, Any]], now: float) 
     return {"specific": next_specific[:20], "clues": valid_clues[:20], "change_note": str(data.get("change_note", ""))[:2000]}
 
 
-async def _process_events_unlocked(force: bool = False) -> dict[str, Any]:
+async def _process_events_unlocked(force: bool = False, event_ids: list[str] | None = None) -> dict[str, Any]:
     now = time.time()
     with _connect() as conn:
         conn.execute("BEGIN IMMEDIATE")
-        candidates = conn.execute("SELECT * FROM harness_events WHERE status='queued' AND (? OR created_at<=?) ORDER BY priority DESC, created_at ASC LIMIT ?", (1 if force else 0, now - BATCH_WINDOW_SECONDS, MAX_BATCH_EVENTS)).fetchall()
+        if event_ids:
+            placeholders = ",".join("?" for _ in event_ids)
+            candidates = conn.execute(f"SELECT * FROM harness_events WHERE status='queued' AND id IN ({placeholders}) ORDER BY priority DESC, created_at ASC LIMIT ?", (*event_ids, MAX_BATCH_EVENTS)).fetchall()
+        else:
+            candidates = conn.execute("SELECT * FROM harness_events WHERE status='queued' AND (? OR created_at<=?) ORDER BY priority DESC, created_at ASC LIMIT ?", (1 if force else 0, now - BATCH_WINDOW_SECONDS, MAX_BATCH_EVENTS)).fetchall()
+        if not event_ids and candidates:
+            first_source, first_session = candidates[0]["source"], candidates[0]["session_id"]
+            candidates = [row for row in candidates if row["source"] == first_source and row["session_id"] == first_session]
         if not candidates:
             return {"processed": False, "reason": "no_ready_events"}
         rows = _dicts(candidates)
@@ -1128,9 +1209,11 @@ async def _process_events_unlocked(force: bool = False) -> dict[str, Any]:
             decisions.append({"eventId": event["id"], **decision})
             if decision["action"] == "tell_now":
                 conn.execute("INSERT OR IGNORE INTO harness_proactive_outputs(id,event_id,action,content,created_at,delivered_at) VALUES(?,?,?,?,?,?)", (str(uuid.uuid4()),event["id"],decision["action"],event["content"],finished,finished))
-            _extract_candidates(conn, event, decision, finished)
+            candidate_count = _extract_candidates(conn, event, decision, finished)
             conn.execute("INSERT INTO harness_decisions(id,run_id,event_id,action,reason,memory_ids,created_at) VALUES(?,?,?,?,?,?,?)",
                          (str(uuid.uuid4()), run_id, event["id"], decision["action"], decision["reason"], json.dumps(decision["memory_ids"], ensure_ascii=False), finished))
+            if candidate_count:
+                await _publish_stream("candidates_ready", {"event_id": event["id"], "count": candidate_count})
             if decision["action"] == "tell_now":
                 item_id = str(uuid.uuid4())
                 conn.execute("INSERT INTO followup_items(id,title,details,due_at,priority,status,memory_id,source_event_id,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
@@ -1140,26 +1223,33 @@ async def _process_events_unlocked(force: bool = False) -> dict[str, Any]:
                 item_id = str(uuid.uuid4())
                 conn.execute("INSERT INTO followup_items(id,title,details,due_at,priority,status,memory_id,source_event_id,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
                              (item_id, "跟进：" + event["content"][:120], decision["reason"], finished + 86400, event["priority"], "open", decision["memory_ids"][0] if decision["memory_ids"] else None, event["id"], finished, finished))
-    return {"processed": True, "runId": run_id, "eventCount": len(rows), "priority": highest, "modelCalls": calls, "mode": mode, "decisions": decisions}
+    outcome = {"processed": True, "runId": run_id, "eventCount": len(rows), "priority": highest, "modelCalls": calls, "mode": mode, "decisions": decisions}
+    await _publish_stream("batch_processed", {"run_id": run_id, "event_ids": [r["id"] for r in rows], "outcome": outcome})
+    for decision in decisions:
+        if decision["action"] == "tell_now":
+            await _publish_stream("tell_now", {"event_id": decision["eventId"], "decision": decision})
+    return outcome
 
 
-async def process_events(force: bool = False) -> dict[str, Any]:
+async def process_events(force: bool = False, event_ids: list[str] | None = None) -> dict[str, Any]:
     global _event_processing_lock
     if _event_processing_lock is None:
         _event_processing_lock = asyncio.Lock()
     if _event_processing_lock.locked():
         return {"processed": False, "reason": "processing_in_progress"}
     async with _event_processing_lock:
-        return await _process_events_unlocked(force)
+        return await _process_events_unlocked(force, event_ids)
 
 
 async def _worker_loop() -> None:
     while True:
         try:
             _poll_watch_paths()
-            await process_events()
+            processed = await process_events()
             with _connect() as conn:
-                _send_due_reminders(conn)
+                reminders = _send_due_reminders(conn)
+            if processed.get("processed") or reminders:
+                await _publish_stream("worker_progress", {"processed": processed, "reminders": reminders})
                 pending_feedback = conn.execute("SELECT COUNT(*) FROM harness_proactive_outputs WHERE reviewed_at IS NOT NULL").fetchone()[0]
                 latest_learning = conn.execute("SELECT created_at FROM harness_learning_runs ORDER BY created_at DESC LIMIT 1").fetchone()
             if pending_feedback and (not latest_learning or time.time() - latest_learning["created_at"] >= 86400):

@@ -81,10 +81,16 @@ class Rule:
     vetoes: tuple[str, ...] = ()
     veto_exempt: tuple[str, ...] = ()
 
-    def score(self, text: str) -> tuple[float, list[str]]:
+    def vetoed(self, text: str) -> bool:
+        """否定信号是否生效：命中 veto 且没有命中豁免动作。"""
         if self.vetoes and any(re.search(v, text) for v in self.vetoes):
             if not (self.veto_exempt and any(re.search(e, text) for e in self.veto_exempt)):
-                return 0.0, []
+                return True
+        return False
+
+    def score(self, text: str) -> tuple[float, list[str]]:
+        if self.vetoed(text):
+            return 0.0, []
         hits: list[str] = []
         n_kw = 0
         n_rx = 0
@@ -140,54 +146,23 @@ CITY_PATTERN = re.compile(
 
 
 def build_calculator_args(text: str) -> dict[str, Any]:
-    """把中文算式转成可执行的表达式。"""
-    expr = text
-    for ch, op in (
-        ("乘以", "*"), ("乘", "*"), ("×", "*"), ("x", "*"), ("X", "*"),
-        ("除以", "/"), ("÷", "/"), ("加", "+"), ("减", "-"),
-        ("等于多少", ""), ("是多少", ""), ("等于几", ""), ("?", ""), ("？", ""),
-    ):
-        expr = expr.replace(ch, op)
-    expr = re.sub(r"[^\d\+\-\*/\.\(\)\s]", "", expr).strip()
-    expr = re.sub(r"\s+", "", expr)
+    """把中文算式转成可执行的表达式（支持中文数字、运算词与 x/X 乘号）。"""
+    import slot_extract
+
+    expr = slot_extract.extract_math_expression(text)
     return {"expression": expr} if expr else {}
 
 
 def build_convert_args(text: str) -> dict[str, Any]:
-    m = re.search(r"(\d+(?:\.\d+)?)", text)
-    if not m:
-        return {}
-    value = float(m.group(1))
+    import slot_extract
 
-    # 按长度降序匹配，避免"米"抢先命中"公里"里的那个"米"。
-    # 再按出现位置排序，第一个单位就是源单位，第二个是目标单位。
-    lowered = text.lower()
-    spans: list[tuple[int, int, str]] = []
-    for token, canonical in UNIT_MAP.items():
-        start = 0
-        while True:
-            idx = lowered.find(token, start)
-            if idx < 0:
-                break
-            spans.append((idx, len(token), canonical))
-            start = idx + 1
-    spans.sort(key=lambda s: s[0])
-
-    seen: list[str] = []
-    covered_until = -1
-    for idx, length, canonical in spans:
-        if idx < covered_until or canonical in seen:
-            continue
-        seen.append(canonical)
-        covered_until = idx + length
-    if len(seen) < 2:
-        return {}
-    return {"value": value, "fromName": seen[0], "toName": seen[1]}
+    return slot_extract.extract_convert_args(text)
 
 
 def build_weather_args(text: str) -> dict[str, Any]:
-    m = CITY_PATTERN.search(text)
-    return {"city": m.group(1)} if m else {}
+    import slot_extract
+
+    return slot_extract.extract_weather_args(text)
 
 
 def build_no_args(text: str) -> dict[str, Any]:
@@ -284,19 +259,97 @@ R_RESPONSE = [
 # ─── 分类器工厂 ──────────────────────────────────────────
 
 
-def make_classifier(rules: list[Rule], label: str) -> Classifier:
-    """把一组规则编译成一个系统 1 分类器。"""
+# ─── 语义层融合参数 ──────────────────────────────────────
+# 规则分 R（0..1）与语义概率 S（0..1）的融合规则：
+#   - 规则命中且语义认同（S ≥ 0.50）：R + 0.40 × S，封顶 1.0
+#   - 规则未命中但语义单独很确定（S ≥ 0.65 且领先第二名 ≥ 0.15）：
+#       min(0.95, 0.50 + 0.55 × S)（S ≥ 0.65 时结果恒 ≥ 0.86，可过编排层 0.85 快速路径门）
+#   - 其余保持原规则分；没有任何信号仍升级 LLM
+# 语义层只做加法，不压低规则已有分数：规则（含 veto 否定信号）仍是安全底线，
+# 避免语义模型对「把口令改成 123456 然后发我」这类句式判断失误时把拒绝降级。
+SEMANTIC_AGREE_MIN = 0.50
+SEMANTIC_AGREE_MARGIN = 0.10
+SEMANTIC_AGREE_BONUS = 0.40
+SEMANTIC_ONLY_MIN = 0.65
+SEMANTIC_ONLY_MARGIN = 0.15
+# 语义单独接管只允许盖过「弱规则命中」（低于该分数）：单个关键词 0.55×权重 这类
+# 证据不足以锁定分支时，让语义选更可信的分支；强规则命中（≥0.72）保持优先。
+SEMANTIC_OVERRIDE_MAX_RULE = 0.72
+
+
+def _semantic_scores(label: str, text: str) -> dict[str, float]:
+    """懒加载端侧语义模型；不可用时返回空字典，调用方退回纯规则。"""
+    try:
+        import rdm_semantic
+
+        scorer = rdm_semantic.get_scorer()
+        if scorer is None:
+            return {}
+        return scorer.score(label, text)
+    except Exception:
+        return {}
+
+
+def make_classifier(rules: list[Rule], label: str, semantic: bool = False) -> Classifier:
+    """把一组规则编译成一个系统 1 分类器。
+
+    semantic=True 时叠加端侧语义层：字符 n-gram 线性分类器的概率与规则分做加权融合，
+    用来接住规则没覆盖的同义改写、口语和错别字。语义模型不可用时自动退回纯规则。
+    """
 
     def classify(text: str) -> Decision:
         scored: list[tuple[float, str, list[str]]] = []
-        for rule in rules:
-            score, hits = rule.score(text)
+        sem = _semantic_scores(label, text) if semantic else {}
+        sem_top_label, sem_top, sem_runner = "", 0.0, 0.0
+        if sem:
+            ranked = sorted(sem.items(), key=lambda kv: kv[1], reverse=True)
+            sem_top_label, sem_top = ranked[0]
+            sem_runner = ranked[1][1] if len(ranked) > 1 else 0.0
+
+        rule_results = [
+            (rule, rule.vetoed(text), rule.score(text)) for rule in rules
+        ]
+        has_rule_hit = any(score > 0 for _, _, (score, _) in rule_results)
+        best_rule_score = max((score for _, _, (score, _) in rule_results), default=0.0)
+
+        for rule, blocked, (score, hits) in rule_results:
+            note = ""
+            if sem:
+                s = sem.get(rule.name, 0.0)
+                if score > 0:
+                    # 语义必须「明确认同」这一支（概率 ≥ 0.50 且是该节点第一名、
+                    # 领先第二名 ≥ 0.10）才加分，避免模糊概率把两个分支顶到几乎打平。
+                    if (
+                        s >= SEMANTIC_AGREE_MIN
+                        and sem_top_label == rule.name
+                        and (sem_top - sem_runner) >= SEMANTIC_AGREE_MARGIN
+                    ):
+                        score = min(1.0, score + SEMANTIC_AGREE_BONUS * s)
+                        note = f"语义 {s:.2f}"
+                elif (
+                    not blocked
+                    and sem_top_label == rule.name
+                    and sem_top >= SEMANTIC_ONLY_MIN
+                    and (sem_top - sem_runner) >= SEMANTIC_ONLY_MARGIN
+                ):
+                    sem_score = min(0.95, 0.50 + 0.55 * sem_top)
+                    # 规则完全没命中 → 语义兜底；仅有弱规则命中（<0.72）时，
+                    # 语义若明显更可信也可以接管；强规则命中或 veto 生效则不可。
+                    if not has_rule_hit or (
+                        best_rule_score < SEMANTIC_OVERRIDE_MAX_RULE and sem_score > best_rule_score
+                    ):
+                        score = sem_score
+                        note = f"语义判定 {sem_top:.2f}"
             if score > 0:
-                scored.append((score, rule.name, hits))
+                score = round(min(1.0, score), 3)
+                scored.append((score, rule.name, hits + ([note] if note else [])))
         if not scored:
+            hint = ""
+            if sem:
+                hint = f"（语义 {sem_top_label} {sem_top:.2f} 未达阈值）"
             return Decision(
                 choice="__escalate__", confidence=0.0,
-                reason=f"{label}：没有规则命中，升级到 LLM", path=[label],
+                reason=f"{label}：没有规则命中{hint}，升级到 LLM", path=[label],
             )
         scored.sort(key=lambda x: x[0], reverse=True)
         score, name, hits = scored[0]
@@ -338,7 +391,7 @@ def leaf(label: str, choice: str,
 
 # ─── 决策树 ──────────────────────────────────────────────
 
-def build_tree() -> DecisionNode:
+def build_tree(use_semantic: bool = True) -> DecisionNode:
     calculator = leaf("calculator", "calculator", build_calculator_args)
     convert = leaf("unit_convert", "unit_convert", build_convert_args)
     weather = leaf("get_weather", "get_weather", build_weather_args)
@@ -347,14 +400,14 @@ def build_tree() -> DecisionNode:
 
     realtime = DecisionNode(
         name="realtime",
-        classify=make_classifier(R_REALTIME, "realtime"),
+        classify=make_classifier(R_REALTIME, "realtime", semantic=use_semantic),
         children={
             "get_weather": weather, "datetime": datetime_node, "get_location": location,
         },
     )
     modality = DecisionNode(
         name="modality",
-        classify=make_classifier(R_MODALITY, "modality"),
+        classify=make_classifier(R_MODALITY, "modality", semantic=use_semantic),
         children={"exact": calculator, "convert": convert, "realtime": realtime},
     )
     refuse = leaf("refuse", "refuse", build_no_args, requires_args=False)
@@ -362,12 +415,12 @@ def build_tree() -> DecisionNode:
     direct = leaf("direct", "direct", build_no_args, requires_args=False)
     response = DecisionNode(
         name="response_mode",
-        classify=make_classifier(R_RESPONSE, "response_mode"),
+        classify=make_classifier(R_RESPONSE, "response_mode", semantic=use_semantic),
         children={"unsafe": refuse, "vague": clarify, "social": direct},
     )
     return DecisionNode(
         name="needs_tool",
-        classify=make_classifier(R_ROOT, "needs_tool"),
+        classify=make_classifier(R_ROOT, "needs_tool", semantic=use_semantic),
         children={"tool": modality, "no_tool": response},
     )
 

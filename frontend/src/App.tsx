@@ -158,7 +158,42 @@ export default function App() {
         setUploadedFiles(prev => prev.filter((_, i) => i !== index))
     }, [])
 
+    const recordGaFeedback = useCallback(async (kind: 'thumbs_up' | 'thumbs_down' | 'regenerate' | 'interrupted', questionIndex?: number, answerOverride?: string) => {
+        const index = questionIndex ?? chat.messages.length - 1
+        let question = ''
+        let answer = answerOverride || ''
+        if (questionIndex !== undefined) {
+            const target = chat.messages[questionIndex]
+            if (!target || target.role !== 'assistant') return
+            answer ||= target.content
+            for (let i = questionIndex - 1; i >= 0; i--) {
+                if (chat.messages[i].role === 'user') { question = chat.messages[i].content; break }
+            }
+        } else {
+            for (let i = index; i >= 0; i--) {
+                const item = chat.messages[i]
+                if (!answer && item.role === 'assistant') answer = item.content
+                else if (item.role === 'user') { question = item.content; break }
+            }
+        }
+        if (!question.trim()) return
+        try {
+            await fetch('/api/ga-feedback', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ question, answer, kind }) })
+        } catch { /* feedback is best-effort and never blocks chat */ }
+    }, [chat.messages])
+
+    const handleCancelChat = useCallback(() => {
+        const partial = chat.streamingText
+        if (partial.trim()) void recordGaFeedback('interrupted', undefined, partial)
+        chat.cancelStream()
+    }, [chat.streamingText, chat.cancelStream, recordGaFeedback])
+
+    const handleChatFeedback = useCallback((kind: 'thumbs_up' | 'thumbs_down', messageIndex: number) => {
+        void recordGaFeedback(kind, messageIndex)
+    }, [recordGaFeedback])
+
     const handleRegenerate = useCallback(() => {
+        void recordGaFeedback('regenerate')
         const result = chat.regenerate()
         if (result) {
             setUploadedFiles(result.files)
@@ -167,7 +202,7 @@ export default function App() {
                 : { sessionId: conversations.sessionId }
             chat.sendMessage(result.text, null, mode, clientIP, result.files, sessionContext)
         }
-    }, [chat, mode, clientIP, conversations])
+    }, [chat, mode, clientIP, conversations, recordGaFeedback])
 
     const handleRetry = useCallback(() => {
         const result = chat.retry()
@@ -261,6 +296,7 @@ export default function App() {
                             error={chat.error}
                             mode={mode}
                             onSendText={(t) => handleSend(t, null)}
+                            onFeedback={handleChatFeedback}
                             onActiveQuestionChange={setOutlineActive}
                             jumpTo={jumpTarget}
                         />
@@ -274,7 +310,7 @@ export default function App() {
                             onFileSelect={handleFileSelect}
                             onFileRemove={handleFileRemove}
                             uploadedFiles={uploadedFiles}
-                            onCancel={chat.cancelStream}
+                            onCancel={handleCancelChat}
                             onDemo={chat.demoStream}
                             onVizDemo={chat.demoVizStream}
                             tokenUsage={chat.tokenUsage}

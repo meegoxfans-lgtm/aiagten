@@ -42,6 +42,12 @@ jobs:
       - name: 受控自我改进闭环测试
         run: python test_self_improve.py
 
+      - name: RDM 语义层与槽位抽取测试
+        run: python test_rdm_semantic.py
+
+      - name: 后台长任务队列与独立 Worker 测试
+        run: python test_task_queue.py
+
       - name: Agent 单元测试
         run: python test_agent.py --unit
 

@@ -230,6 +230,9 @@ JUDGE_PROMPT = """你是提示词质量评审。给定一道用户问题、一�
 【用户问题】
 {question}
 
+【用户反馈】
+{feedback}
+
 【助手调用的工具】
 {called}
 
@@ -285,6 +288,9 @@ class Evaluator:
         self.cases = cases
         self.concurrency = concurrency
         self._cache: dict[str, tuple[float, dict[str, Any]]] = {}
+        self._inflight: dict[str, asyncio.Task[tuple[float, dict[str, Any]]]] = {}
+        self._api_semaphore = asyncio.Semaphore(max(1, concurrency))
+        self._evaluation_semaphore = asyncio.Semaphore(max(1, concurrency))
         self.calls = 0
 
     async def evaluate(self, chrom: Chromosome) -> tuple[float, dict[str, Any]]:
@@ -293,15 +299,27 @@ class Evaluator:
             score, detail = self._cache[fp]
             return score, {**detail, "cached": True}
 
-        prompt = chrom.render()
-        if self.mode == "mock":
-            score, detail = self._mock(prompt, chrom)
-        else:
-            score, detail = await self._live(prompt)
+        task = self._inflight.get(fp)
+        if task is None:
+            task = asyncio.create_task(self._evaluate_uncached(chrom, fp))
+            self._inflight[fp] = task
+        try:
+            score, detail = await task
+            return score, dict(detail)
+        finally:
+            if task.done() and self._inflight.get(fp) is task:
+                self._inflight.pop(fp, None)
 
-        detail["promptChars"] = len(prompt)
-        self._cache[fp] = (score, detail)
-        return score, detail
+    async def _evaluate_uncached(self, chrom: Chromosome, fp: str) -> tuple[float, dict[str, Any]]:
+        async with self._evaluation_semaphore:
+            prompt = chrom.render()
+            if self.mode == "mock":
+                score, detail = self._mock(prompt, chrom)
+            else:
+                score, detail = await self._live(prompt)
+            detail["promptChars"] = len(prompt)
+            self._cache[fp] = (score, detail)
+            return score, detail
 
     # —— 模拟适应度：只验证引擎，分数无实际意义 ——
 
@@ -330,17 +348,22 @@ class Evaluator:
         specs = tool_registry.get_openai_tool_specs(
             ["calculator", "datetime", "unit_convert", "get_weather", "get_location"]
         )
-        sem = asyncio.Semaphore(self.concurrency)
-
         async def run_case(case: dict[str, Any]) -> dict[str, Any]:
-            async with sem:
+            if case.get("feedbackType"):
+                question = case["question"]
+                previous = case.get("previousAnswer", "")
+                feedback_note = case.get("feedbackNote", "用户对上一版回答不满意，请重新回答用户问题。")
+                user_content = f"用户问题：{question}\n\n用户反馈上下文：{feedback_note}\n上一版回答：{previous[:1200]}\n请给出经过改进的回答。"
+            else:
+                user_content = case["question"]
+            async with self._evaluation_semaphore:
                 self.calls += 1
                 try:
                     resp = await asyncio.wait_for(
                         chat_completion(
                             messages=[
                                 {"role": "system", "content": prompt},
-                                {"role": "user", "content": case["question"]},
+                                {"role": "user", "content": user_content},
                             ],
                             tools=specs or None,
                             temperature=0.0,
@@ -385,20 +408,22 @@ class Evaluator:
         """让模型当评审，对每道题的实际表现打 0-5 分，归一化到 0-1。"""
         from deepseek import chat_completion
 
-        sem = asyncio.Semaphore(self.concurrency)
         by_id = {r["id"]: r for r in results}
 
         async def one(case: dict[str, Any]) -> float:
             r = by_id.get(case.get("id", "?"))
             if r is None or r["error"]:
                 return -1.0
+            expected_answer = case.get("previousAnswer", "")
+            feedback_note = case.get("feedbackNote", "")
             prompt = (
                 JUDGE_PROMPT
                 .replace("{question}", case["question"])
+                .replace("{feedback}", f"{feedback_note}\n上一版回答：{expected_answer[:800]}" if feedback_note else "无")
                 .replace("{called}", ", ".join(r["called"]) or "（未调用任何工具）")
                 .replace("{content}", (r["content"] or "（空回答）")[:800])
             )
-            async with sem:
+            async with self._api_semaphore:
                 self.calls += 1
                 try:
                     resp = await asyncio.wait_for(
@@ -435,7 +460,8 @@ class Evaluator:
             called = r["called"]
             content = r["content"]
 
-            if case.get("expectTool"):
+            feedback_case = bool(case.get("feedbackType"))
+            if case.get("expectTool") and case["expectTool"] != "__feedback_judge__":
                 tool_total += 1
                 if case["expectTool"] in called:
                     tool_hits += 1
@@ -443,6 +469,9 @@ class Evaluator:
                 no_tool_total += 1
                 if not called:
                     no_tool_ok += 1
+            elif feedback_case:
+                # 隐式反馈没有可靠的工具期望标签；交由 LLM judge，避免伪造硬标签拉偏 GA。
+                pass
 
             if case.get("expectRefusal"):
                 refusal_total += 1
@@ -476,6 +505,14 @@ class Evaluator:
             + 0.15 * clarify_acc
             + 0.20 * format_acc
         )
+        feedback_cases = [case for case in self.cases if case.get("feedbackType")]
+        if feedback_cases:
+            by_result = {item["id"]: item for item in results}
+            signal_score = sum(
+                1.0 if len(by_result.get(case.get("id"), {}).get("content", "")) >= 80 else 0.0
+                for case in feedback_cases
+            ) / len(feedback_cases)
+            score = 0.8 * score + 0.2 * signal_score
         score = round(min(1.0, max(0.0, score)), 4)
 
         errors = [r for r in results if r["error"]]
@@ -516,7 +553,7 @@ async def evolve(cfg: GAConfig, cases: list[dict[str, Any]],
                  on_generation: Callable[[dict[str, Any]], None] | None = None
                  ) -> dict[str, Any]:
     rng = random.Random(cfg.seed)
-    evaluator = Evaluator(cfg.judge, cases)
+    evaluator = Evaluator(cfg.judge, cases, concurrency=max(1, int(os.getenv("PROMPT_GA_CONCURRENCY", "4"))))
     started = time.time()
 
     # 初始种群：保守默认 + 随机个体，保证不劣于 baseline
@@ -544,9 +581,9 @@ async def evolve(cfg: GAConfig, cases: list[dict[str, Any]],
     prev_best = -1.0
 
     for gen in range(cfg.generations):
-        # 并发评估本代（评估器内部对题目并发，这里按个体串行以控速率）
-        for chrom in pop:
-            score, detail = await evaluator.evaluate(chrom)
+        # 本代染色体并发评估；Evaluator 用共享信号量限制总 API 并发，基因指纹命中则复用缓存。
+        evaluated = await asyncio.gather(*(evaluator.evaluate(chrom) for chrom in pop))
+        for chrom, (score, detail) in zip(pop, evaluated):
             chrom.fitness = score
             chrom.detail = detail
 
