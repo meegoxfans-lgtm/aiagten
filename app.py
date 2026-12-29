@@ -27,7 +27,8 @@ from routers import tts as tts_router
 from routers import harness as harness_router
 from routers import ga_feedback as ga_feedback_router
 from routers import tasks as tasks_router
-from harness import start_worker, stop_worker
+from routers import rdm_feedback as rdm_feedback_router
+from harness import start_worker, stop_worker, events_stream
 from contextlib import asynccontextmanager
 
 def _warmup_rdm_semantic() -> None:
@@ -68,6 +69,13 @@ app.include_router(tts_router.router)
 app.include_router(harness_router.router)
 app.include_router(ga_feedback_router.router)
 app.include_router(tasks_router.router)
+app.include_router(rdm_feedback_router.router)
+
+
+@app.get("/api/events/stream")
+async def events_stream_endpoint(request: Request, after: str | None = None):
+    return await events_stream(request, after)
+
 
 # 静态文件 - React 构建产物优先，旧版静态文件作为回退
 dist_dir = os.path.join(os.path.dirname(__file__), "static", "dist")

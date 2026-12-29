@@ -14,6 +14,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 import rdm  # noqa: E402
+import rdm_store  # noqa: E402
 import rdm_semantic  # noqa: E402
 import slot_extract  # noqa: E402
 
@@ -33,7 +34,10 @@ def main() -> int:
     tmp = tempfile.TemporaryDirectory()
     old_dir = os.environ.get("RDM_SEMANTIC_DIR")
     old_flag = os.environ.get("RDM_SEMANTIC")
+    old_active_config = os.environ.get("RDM_ACTIVE_CONFIG")
+    rdm_store_cache = dict(rdm_store._CACHE)
     os.environ["RDM_SEMANTIC_DIR"] = tmp.name
+    os.environ["RDM_ACTIVE_CONFIG"] = str(Path(tmp.name) / "active_rules.json")
     os.environ.pop("RDM_SEMANTIC", None)
     rdm_semantic.reset_cache()
     try:
@@ -126,12 +130,39 @@ def main() -> int:
         expect("纯规则树：未见问法升级", rdm.decide("沈阳今天啥天儿", tree=rule_only_tree).escalated)
         expect("纯规则树：常规题正常", rdm.decide("1234 乘以 5678 等于多少", tree=rule_only_tree).choice == "calculator")
 
-        print("8. 安全边界回归脚本")
-        proc = subprocess.run(
-            [sys.executable, str(ROOT / "rdm_regress.py")], cwd=str(ROOT),
-            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120,
-        )
-        expect("rdm_regress.py 全部通过", proc.returncode == 0, (proc.stdout or "")[-300:])
+        print("8. RDM 配置 mtime 热加载与状态恢复")
+        active_path = rdm_store.active_path()
+        baseline_config = rdm_store.load_active()
+        sample_rule = next(rule for rule in rdm.R_ROOT if rule.patterns)
+        sample_key = f"needs_tool/{sample_rule.name}"
+        sample_pattern = sample_rule.patterns[0]
+        baseline_weight = sample_rule.weight
+        first_config = {**baseline_config, "version": 20, "weights": {sample_key: 1.23}, "enabled_patterns": {sample_key: {sample_pattern: False}}}
+        rdm_store._atomic_json(active_path, first_config)
+        rdm_store._CACHE.update(key=None, value=None)
+        rdm._apply_active_rules()
+        expect("mtime 更新后规则权重生效", abs(sample_rule.weight - 1.23) < 1e-9)
+        expect("mtime 更新后正则关闭", sample_pattern not in sample_rule.patterns)
+        second_config = {**baseline_config, "version": 21, "weights": {}, "enabled_patterns": {sample_key: {sample_pattern: True}}}
+        rdm_store._atomic_json(active_path, second_config)
+        rdm_store._CACHE.update(key=None, value=None)
+        rdm._apply_active_rules()
+        expect("再次晋升恢复源码权重", abs(sample_rule.weight - baseline_weight) < 1e-9)
+        expect("再次晋升重新启用正则", sample_pattern in sample_rule.patterns)
+        active_path.unlink(missing_ok=True)
+        rdm_store._CACHE.update(key=None, value=None)
+        rdm._active_pattern_state = {}
+        rdm._active_keyword_state = {}
+        rdm._active_weight_state = {}
+        rdm._applied_config_key = None
+        rdm._apply_active_rules()
+
+        print("9. 安全边界回归脚本")
+        # 直接调用安全回归入口，避免已加载本地语义模型后再启动第二个 BLAS
+        # 进程，导致 Windows 下出现 OpenBLAS 内存分配失败。
+        import rdm_regress
+        regress_code = rdm_regress.main()
+        expect("rdm_regress.py 全部通过", regress_code == 0)
 
         print(f"\n结果: {passed}/{total} 通过")
         return 0 if passed == total else 1
@@ -144,7 +175,17 @@ def main() -> int:
             os.environ.pop("RDM_SEMANTIC", None)
         else:
             os.environ["RDM_SEMANTIC"] = old_flag
+        if old_active_config is None:
+            os.environ.pop("RDM_ACTIVE_CONFIG", None)
+        else:
+            os.environ["RDM_ACTIVE_CONFIG"] = old_active_config
         rdm_semantic.reset_cache()
+        rdm_store._CACHE.update(rdm_store_cache)
+        rdm._active_pattern_state = {}
+        rdm._active_keyword_state = {}
+        rdm._active_weight_state = {}
+        rdm._applied_config_key = None
+        rdm._apply_active_rules()
         tmp.cleanup()
 
 

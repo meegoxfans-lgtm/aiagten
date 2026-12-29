@@ -137,11 +137,12 @@ class SQLitePersistence:
             self._conn = sqlite3.connect(
                 db_path,
                 check_same_thread=False,
-                timeout=10.0,  # 10 秒等待锁
+                timeout=5.0,
             )
 
             # 启用 WAL 模式 (关键: 并发读不阻塞写)
             self._conn.execute("PRAGMA journal_mode=WAL")
+            self._conn.execute("PRAGMA busy_timeout=5000")
             # 正常同步级别 (平衡安全性和性能)
             self._conn.execute("PRAGMA synchronous=NORMAL")
             # 外键约束

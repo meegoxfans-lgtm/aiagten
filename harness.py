@@ -45,6 +45,10 @@ _stream_subscribers: set[asyncio.Queue[dict[str, Any]]] = set()
 
 async def _publish_stream(kind: str, data: dict[str, Any]) -> None:
     event = {"id": str(uuid.uuid4()), "kind": kind, "created_at": time.time(), **data}
+    try:
+        await asyncio.to_thread(task_queue.publish_system_event, kind, "harness", str(data.get("event_id") or data.get("run_id") or ""), data)
+    except Exception:
+        pass
     stale: list[asyncio.Queue[dict[str, Any]]] = []
     for queue in tuple(_stream_subscribers):
         try:
@@ -82,9 +86,10 @@ def _file_snapshot(path: str, recursive: bool = False) -> dict[str, Any]:
 
 def _connect() -> sqlite3.Connection:
     Path(DB_PATH).parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(DB_PATH, timeout=10)
+    conn = sqlite3.connect(DB_PATH, timeout=5)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA busy_timeout=5000")
     conn.execute("PRAGMA foreign_keys=ON")
     conn.executescript("""
     CREATE TABLE IF NOT EXISTS harness_events (
@@ -572,6 +577,7 @@ def status() -> dict[str, Any]:
         guideline_version, guideline_rules, guideline_clues = _latest_guideline(conn)
         return {"queued": queued, "dailyCalls": _daily_calls(conn), "dailyBudget": DAILY_CALL_BUDGET,
                 "windowSeconds": BATCH_WINDOW_SECONDS, "queueLimit": MAX_QUEUED_EVENTS, "modelConfigured": bool(os.getenv("DEEPSEEK_API_KEY")),
+                "eventStream": {"path": "/api/events/stream", "durable": True, "retainedEvents": 2000},
                 "stream": {"enabled": True, "heartbeatSeconds": SSE_HEARTBEAT_SECONDS},
                 "events": _dicts(recent), "runs": _dicts(runs), "items": _dicts(open_items),
                 "memories": _dicts(memories), "notifications": _dicts(notifications), "decisions": _dicts(decisions), "candidates": _dicts(candidates), "tasks": _dicts(tasks), "taskUpdates": _dicts(task_updates),
@@ -637,7 +643,7 @@ def _poll_watch_paths() -> int:
 
 
 @router.post("/events")
-def add_event(payload: EventInput) -> dict[str, Any]:
+async def add_event(payload: EventInput) -> dict[str, Any]:
     now = time.time()
     event_id = payload.event_id or str(uuid.uuid4())
     source = payload.source.strip()
@@ -656,6 +662,10 @@ def add_event(payload: EventInput) -> dict[str, Any]:
         except sqlite3.IntegrityError:
             return {"accepted": False, "duplicate": True, "duplicateOf": event_id}
         count = conn.execute("SELECT COUNT(*) FROM harness_events WHERE status='queued'").fetchone()[0]
+    try:
+        await asyncio.to_thread(task_queue.publish_system_event, "event_received", "harness", event_id, {"event_id": event_id, "source": source, "session_id": session_id, "priority": payload.priority, "content": payload.content.strip()[:1200]})
+    except Exception:
+        pass
     return {"accepted": True, "eventId": event_id, "queued": count, "readyAfterSeconds": BATCH_WINDOW_SECONDS}
 
 
@@ -689,36 +699,40 @@ async def add_signal(payload: SignalInput) -> dict[str, Any]:
         key = (source.casefold(), payload.session_id.strip())
         _signal_windows.setdefault(key, []).append(now)
         await _publish_stream("signal_received", {"event_id": event_id, "source": source, "session_id": payload.session_id.strip(), "urgent": False})
+    try:
+        await asyncio.to_thread(task_queue.publish_system_event, "signal_received", "harness", event_id, {"event_id": event_id, "source": source, "session_id": payload.session_id.strip(), "urgent": urgent})
+    except Exception:
+        pass
     return {**event, "signalStored": True, "schemaVersion": 1, "urgent": urgent, "readyAfterSeconds": 0 if urgent else BATCH_WINDOW_SECONDS}
 
 
 @router.get("/stream")
 async def harness_stream(request: Request, after: str | None = Query(default=None)) -> StreamingResponse:
+    return await events_stream(request, after)
+
+
+async def events_stream(request: Request, after: str | None = None) -> StreamingResponse:
     queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=100)
     _stream_subscribers.add(queue)
     async def stream():
-        last_task_ids: set[str] = set()
         last_heartbeat = time.monotonic()
+        task_queue.init_db()
+        recent = await asyncio.to_thread(task_queue.events_after, 0, 1)
+        cursor = max(0, int(recent[0]["seq"]) - 1) if after is None and recent else (int(after) if after and after.isdigit() else 0)
         try:
             yield ": connected\n\n"
             while True:
                 if await request.is_disconnected():
                     break
                 try:
-                    event = await asyncio.wait_for(queue.get(), timeout=1)
-                    yield f"id: {event['id']}\ndata: {json.dumps(event, ensure_ascii=False)}\n\n"
-                    continue
+                    await asyncio.wait_for(queue.get(), timeout=1)
                 except asyncio.TimeoutError:
                     pass
-                task_events = task_queue.recent_events(limit=100, kind_prefix="harness:")
-                for task_event in reversed(task_events):
-                    task_id = str(task_event.get("id", ""))
-                    if task_id and task_id not in last_task_ids:
-                        last_task_ids.add(task_id)
-                        event = {"id": str(uuid.uuid4()), "kind": "task_progress", "created_at": time.time(), "task": task_event}
-                        yield f"id: {event['id']}\ndata: {json.dumps(event, ensure_ascii=False)}\n\n"
-                if len(last_task_ids) > 500:
-                    last_task_ids = set(list(last_task_ids)[-250:])
+                system_events = await asyncio.to_thread(task_queue.events_after, cursor, 200)
+                for stored_event in system_events:
+                    cursor = max(cursor, int(stored_event["seq"]))
+                    event = {"id": str(stored_event["seq"]), "kind": stored_event["kind"], "source": stored_event["source"], "entity_id": stored_event["entity_id"], "created_at": stored_event["created_at"], **stored_event.get("payload", {})}
+                    yield f"id: {event['id']}\ndata: {json.dumps(event, ensure_ascii=False)}\n\n"
                 if time.monotonic() - last_heartbeat >= SSE_HEARTBEAT_SECONDS:
                     last_heartbeat = time.monotonic()
                     yield ": heartbeat\n\n"

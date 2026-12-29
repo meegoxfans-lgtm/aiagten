@@ -126,6 +126,62 @@ def _drawcast_error(msg: str) -> Exception:
     return RuntimeError(msg)
 
 
+async def _transcribe_audio_handler(ctx: TaskContext) -> dict[str, Any]:
+    from pathlib import Path
+    import httpx
+
+    audio_path = Path(str(ctx.payload.get("path", ""))).resolve()
+    upload_root = (Path(__file__).resolve().parent / "data" / "perception_uploads").resolve()
+    if upload_root not in audio_path.parents or not audio_path.is_file():
+        raise PermanentTaskError("音频任务路径无效或不在隔离上传目录")
+    ctx.progress(15, "读取音频并调用本地转写桥接")
+    try:
+        from local_perception import transcribe_audio
+        text = await asyncio.to_thread(transcribe_audio, str(audio_path))
+        provider = "local_whisper"
+    except ImportError:
+        api_key = os.getenv("DEEPSEEK_API_KEY", "")
+        if not api_key:
+            raise PermanentTaskError("未安装 local_perception Whisper 桥接，且没有可用转写服务")
+        async with httpx.AsyncClient(timeout=180) as client:
+            with audio_path.open("rb") as audio_file:
+                response = await client.post(
+                    "https://api.deepseek.com/v1/audio/transcriptions",
+                    headers={"Authorization": f"Bearer {api_key}"},
+                    data={"model": os.getenv("LOCAL_WHISPER_MODEL", "whisper-1")},
+                    files={"file": (audio_path.name, audio_file, "application/octet-stream")},
+                )
+            response.raise_for_status()
+            text = str(response.json().get("text", "")).strip()
+        provider = "whisper_api"
+    ctx.check_cancelled()
+    if not text:
+        raise PermanentTaskError("语音转写没有返回文本")
+    import harness
+    result = await asyncio.to_thread(
+        harness.add_signal,
+        harness.SignalInput(source="microphone", modality="audio", event_type="transcription", content=text, payload={"provider": provider, "task_id": ctx.task_id}, session_id=str(ctx.payload.get("session_id", ""))),
+    )
+    return {"text": text[:12000], "provider": provider, "signal": result}
+
+
+async def _rdm_retrain_handler(ctx: TaskContext) -> dict[str, Any]:
+    import rdm
+    import rdm_semantic
+
+    ctx.progress(10, "读取新增纠偏样本")
+    corpus = await asyncio.to_thread(rdm_semantic._collect_corpus)
+    sample_count = sum(len(items) for items in corpus.values())
+    ctx.check_cancelled()
+    ctx.progress(35, "训练端侧语义分类器")
+    model = await asyncio.to_thread(rdm_semantic.train_model)
+    ctx.check_cancelled()
+    ctx.progress(85, "重载分类器并验证可用")
+    await asyncio.to_thread(rdm_semantic.get_scorer, True)
+    await asyncio.to_thread(rdm.load_active_config)
+    return {"modelVersion": model.get("version"), "samples": sample_count, "trained": True}
+
+
 async def _drawcast_prepare_handler(ctx: TaskContext) -> dict[str, Any]:
     """白板视频阶段一：脚本生成（断点：scriptPath）→ 布局预览（断点：preview）。"""
     from tools import drawcast
@@ -206,6 +262,8 @@ def _load_builtin_handlers() -> None:
     if not _HANDLERS:
         register_handler("harness:memory_summary", _harness_task_handler)
         register_handler("harness:event_digest", _harness_task_handler)
+        register_handler("rdm:retrain", _rdm_retrain_handler)
+        register_handler("perception:transcribe", _transcribe_audio_handler)
         register_handler("drawcast:prepare", _drawcast_prepare_handler)
         register_handler("drawcast:render", _drawcast_render_handler)
 

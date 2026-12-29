@@ -116,10 +116,36 @@ export default function Harness() {
         } catch { /* 下一轮刷新重试 */ }
     }, [])
 
+    const lastEventSeq = useRef(0)
     useEffect(() => {
         void refresh()
-        const timer = window.setInterval(() => void refresh(), 3000)
-        return () => window.clearInterval(timer)
+        let reconnectTimer = 0
+        let closed = false
+        let source: EventSource | null = null
+        const connect = () => {
+            if (closed) return
+            source = new EventSource(`/api/events/stream?after=${lastEventSeq.current}`)
+            source.onmessage = (event) => {
+                lastEventSeq.current = Math.max(lastEventSeq.current, Number(event.lastEventId) || 0)
+                try {
+                    const update = JSON.parse(event.data) as { kind?: string; task_id?: string; progress?: number; message?: string; status?: string; title?: string; current_step?: string; result?: string; error?: string }
+                    if (update.kind === 'task_progress' && update.task_id) {
+                        setSnapshot(current => current ? { ...current, tasks: current.tasks.map(task => task.id === update.task_id ? { ...task, progress: update.progress ?? task.progress, status: update.status ? update.status.toLowerCase() : task.status, title: update.title ?? task.title, current_step: update.current_step ?? update.message ?? task.current_step, result: update.result ?? task.result, error: update.error ?? task.error } : task) } : current)
+                        if (update.progress === 0 && update.status === 'PENDING') void refresh()
+                    }
+                } catch { /* ignore malformed event */ }
+            }
+            source.onerror = () => {
+                source?.close()
+                if (!closed) reconnectTimer = window.setTimeout(connect, 2000)
+            }
+        }
+        connect()
+        return () => {
+            closed = true
+            source?.close()
+            window.clearTimeout(reconnectTimer)
+        }
     }, [refresh])
 
     const run = useCallback(async (action: () => Promise<string | void>) => {

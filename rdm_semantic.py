@@ -31,6 +31,7 @@ import argparse
 import json
 import os
 import sys
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -626,7 +627,8 @@ def _collect_corpus() -> dict[str, list[tuple[str, str]]]:
                     if label not in NODES[node] or not isinstance(texts, list):
                         continue
                     corpus[node].extend(
-                        (str(t).strip(), label) for t in texts if str(t).strip()
+                        ((str(t.get("text", "")).strip() if isinstance(t, dict) else str(t).strip()), label)
+                        for t in texts if (str(t.get("text", "")).strip() if isinstance(t, dict) else str(t).strip())
                     )
     return corpus
 
@@ -742,17 +744,23 @@ class SemanticScorer:
 
 _SCORER: SemanticScorer | None = None
 _SCORER_LOADED = False
+_SCORER_MTIME: int | None = None
 
 
 def get_scorer(force_reload: bool = False) -> SemanticScorer | None:
-    """懒加载语义模型；关闭、缺依赖或模型损坏时返回 None（调用方退回纯规则）。"""
-    global _SCORER, _SCORER_LOADED
-    if force_reload:
+    """懒加载语义模型；跨进程模型文件更新时间变化时自动重新加载。"""
+    global _SCORER, _SCORER_LOADED, _SCORER_MTIME
+    try:
+        current_mtime = model_path().stat().st_mtime_ns
+    except OSError:
+        current_mtime = None
+    if force_reload or (_SCORER_LOADED and current_mtime != _SCORER_MTIME):
         _SCORER = None
         _SCORER_LOADED = False
     if _SCORER_LOADED:
         return _SCORER
     _SCORER_LOADED = True
+    _SCORER_MTIME = current_mtime
     if os.getenv("RDM_SEMANTIC", "1").strip().lower() in ("0", "false", "off", "no"):
         return None
     try:
@@ -771,10 +779,50 @@ def get_scorer(force_reload: bool = False) -> SemanticScorer | None:
     return _SCORER
 
 
+def append_feedback_sample(node: str, label: str, text: str, feedback_id: str) -> dict[str, Any]:
+    if node not in NODES or label not in NODES[node] or not text.strip():
+        raise ValueError("无效的 RDM 纠偏标签或文本")
+    path = _data_dir() / "train.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = path.with_suffix(".json.lock")
+    with lock_path.open("a+b") as lock:
+        if os.name == "nt":
+            import msvcrt
+            lock.seek(0, os.SEEK_END)
+            if lock.tell() == 0:
+                lock.write(b"0"); lock.flush()
+            lock.seek(0); msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        try:
+            try:
+                data = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+            except (OSError, json.JSONDecodeError):
+                data = {}
+            samples = data.setdefault(node, {}).setdefault(label, [])
+            if not isinstance(samples, list):
+                samples = data[node][label] = []
+            sample = {"text": text.strip()[:4000], "feedback_id": feedback_id}
+            if any(isinstance(item, dict) and item.get("feedback_id") == feedback_id for values in data.get(node, {}).values() if isinstance(values, list) for item in values):
+                return {"stored": False, "duplicate": True}
+            samples.append(sample)
+            temp = path.with_name(path.name + f".{uuid.uuid4().hex}.tmp")
+            temp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            os.replace(temp, path)
+            return {"stored": True, "node": node, "label": label, "count": len(samples)}
+        finally:
+            if os.name == "nt":
+                lock.seek(0); msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+
+
 def reset_cache() -> None:
-    global _SCORER, _SCORER_LOADED
+    global _SCORER, _SCORER_LOADED, _SCORER_MTIME
     _SCORER = None
     _SCORER_LOADED = False
+    _SCORER_MTIME = None
 
 
 def main(argv: list[str] | None = None) -> int:

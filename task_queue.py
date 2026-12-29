@@ -98,6 +98,16 @@ CREATE TABLE IF NOT EXISTS background_workers (
   stopped_at REAL,
   current_task_id TEXT NOT NULL DEFAULT ''
 );
+CREATE TABLE IF NOT EXISTS system_events (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  event_id TEXT NOT NULL UNIQUE,
+  kind TEXT NOT NULL,
+  source TEXT NOT NULL DEFAULT '',
+  entity_id TEXT NOT NULL DEFAULT '',
+  payload_json TEXT NOT NULL DEFAULT '{}',
+  created_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_system_events_created ON system_events(created_at, seq);
 """
 
 
@@ -106,10 +116,10 @@ def _connect() -> sqlite3.Connection:
     parent = os.path.dirname(os.path.abspath(path))
     if parent:
         os.makedirs(parent, exist_ok=True)
-    conn = sqlite3.connect(path, timeout=15, isolation_level=None)
+    conn = sqlite3.connect(path, timeout=5, isolation_level=None)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute("PRAGMA busy_timeout=15000")
+    conn.execute("PRAGMA busy_timeout=5000")
     conn.execute("PRAGMA foreign_keys=ON")
     return conn
 
@@ -117,6 +127,10 @@ def _connect() -> sqlite3.Connection:
 def init_db() -> None:
     with _connect() as conn:
         conn.executescript(_SCHEMA)
+
+
+def database_path() -> str:
+    return DB_PATH
 
 
 @contextmanager
@@ -135,11 +149,47 @@ def _write_tx() -> Iterator[sqlite3.Connection]:
         conn.close()
 
 
+def _publish_system_event(conn: sqlite3.Connection, kind: str, source: str, entity_id: str, payload: dict[str, Any], now: float | None = None) -> str:
+    event_id = str(uuid.uuid4())
+    cursor = conn.execute(
+        "INSERT INTO system_events(event_id,kind,source,entity_id,payload_json,created_at) VALUES(?,?,?,?,?,?)",
+        (event_id, kind[:80], source[:80], entity_id[:160], json.dumps(payload, ensure_ascii=False, default=str), now or time.time()),
+    )
+    conn.execute("DELETE FROM system_events WHERE seq <= (SELECT COALESCE(MAX(seq),0)-2000 FROM system_events)")
+    return str(cursor.lastrowid)
+
+
+def publish_system_event(kind: str, source: str, entity_id: str, payload: dict[str, Any]) -> str:
+    with _write_tx() as conn:
+        return _publish_system_event(conn, kind, source, entity_id, payload)
+
+
+def events_after(seq: int = 0, limit: int = 200) -> list[dict[str, Any]]:
+    with _connect() as conn:
+        rows = conn.execute("SELECT seq,event_id,kind,source,entity_id,payload_json,created_at FROM system_events WHERE seq>? ORDER BY seq LIMIT ?", (max(0, int(seq)), max(1, min(500, int(limit))))).fetchall()
+    result = []
+    for row in rows:
+        item = dict(row)
+        try:
+            item["payload"] = json.loads(item.pop("payload_json") or "{}")
+        except (TypeError, json.JSONDecodeError):
+            item["payload"] = {}
+        result.append(item)
+    return result
+
+
 def _insert_event(conn: sqlite3.Connection, task_id: str, progress: int, message: str, level: str, now: float) -> None:
     conn.execute(
         "INSERT INTO background_task_events(id,task_id,progress,message,level,created_at) VALUES(?,?,?,?,?,?)",
         (str(uuid.uuid4()), task_id, int(progress), message, level, now),
     )
+    task = conn.execute("SELECT kind,status,title,current_step,result_json,error FROM background_tasks WHERE id=?", (task_id,)).fetchone()
+    payload = {"task_id": task_id, "progress": int(progress), "message": message[:4000], "level": level}
+    if task:
+        payload.update({"kind": task["kind"], "status": task["status"], "title": task["title"], "current_step": task["current_step"], "result": _parse_result(task["result_json"]), "error": task["error"]})
+    _publish_system_event(conn, "task_progress", "worker", task_id, payload, now)
+    if task and task["kind"].startswith("drawcast:") and int(progress) >= 100:
+        _publish_system_event(conn, "drawcast_render_completed", "worker", task_id, payload, now)
 
 
 def _parse_json(raw: str, default: Any) -> Any:

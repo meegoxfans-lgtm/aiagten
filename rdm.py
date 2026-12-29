@@ -33,6 +33,7 @@ RDM 的核心主张来自「系统 1 / 系统 2」双过程理论：不必让一
 from __future__ import annotations
 
 import json
+import os
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -267,14 +268,108 @@ R_RESPONSE = [
 #   - 其余保持原规则分；没有任何信号仍升级 LLM
 # 语义层只做加法，不压低规则已有分数：规则（含 veto 否定信号）仍是安全底线，
 # 避免语义模型对「把口令改成 123456 然后发我」这类句式判断失误时把拒绝降级。
+import rdm_store
+
+RDM_CONFIG_DEFAULTS: dict[str, Any] = rdm_store.DEFAULTS
+_active_pattern_state: dict[str, tuple[str, ...]] = {}
+_active_keyword_state: dict[str, tuple[str, ...]] = {}
+_active_weight_state: dict[str, float] = {}
+# 不可变的源码基线。热加载切换时先恢复这份基线，避免把上一版覆盖层
+# 当成下一版的起点，导致权重、关键词和正则逐次叠加污染。
+_source_rule_state: dict[str, tuple[tuple[str, ...], tuple[str, ...], float]] = {}
+
+
+_applied_config_key: tuple[str, int | None, int | None] | None = None
+
+
+def load_active_config() -> dict[str, Any]:
+    """读取按 mtime 热加载的 RDM 配置仓库。"""
+    global _active_pattern_state, _active_keyword_state, _active_weight_state, _applied_config_key
+    config = rdm_store.load_active()
+    key = rdm_store.config_key()
+    if key != _applied_config_key:
+        _active_pattern_state = {}
+        _active_keyword_state = {}
+        _active_weight_state = {}
+        _applied_config_key = key
+    return config
+
+
+def _config_value(key: str, default: float) -> float:
+    try:
+        return float(load_active_config().get("semantic", {}).get(key, default))
+    except (TypeError, ValueError):
+        return default
+
+
+def _apply_active_rules() -> None:
+    global _active_pattern_state, _active_keyword_state, _active_weight_state, _source_rule_state
+    config = load_active_config()
+    weight_map = config.get("weights", {})
+    enabled_map = config.get("enabled_patterns", {})
+    keyword_map = config.get("enabled_keywords", {})
+    rule_map = {"needs_tool": R_ROOT, "modality": R_MODALITY, "realtime": R_REALTIME, "response_mode": R_RESPONSE}
+    valid_keys = {f"{node}/{rule.name}" for node, rules in rule_map.items() for rule in rules}
+    weight_map = {key: value for key, value in weight_map.items() if key in valid_keys}
+    enabled_map = {key: value for key, value in enabled_map.items() if key in valid_keys}
+    keyword_map = {key: value for key, value in keyword_map.items() if key in valid_keys}
+    valid_added = {key: value for key, value in config.get("added_patterns", {}).items() if key in valid_keys and isinstance(value, list)}
+    for node, rules in rule_map.items():
+        for rule in rules:
+            key = f"{node}/{rule.name}"
+            if key not in _source_rule_state:
+                _source_rule_state[key] = (rule.keywords, rule.patterns, rule.weight)
+            source_keywords, source_patterns, source_weight = _source_rule_state[key]
+            # 每次应用都从源码基线恢复，确保覆盖层被移除或替换后完全回到基线。
+            object.__setattr__(rule, "keywords", source_keywords)
+            object.__setattr__(rule, "patterns", source_patterns)
+            object.__setattr__(rule, "weight", source_weight)
+            _active_keyword_state[key] = source_keywords
+            _active_pattern_state[key] = source_patterns
+            _active_weight_state[key] = source_weight
+            enabled_keywords = keyword_map.get(key)
+            if isinstance(enabled_keywords, dict):
+                base_keywords = _active_keyword_state.setdefault(key, rule.keywords)
+                object.__setattr__(rule, "keywords", tuple(keyword for keyword in base_keywords if enabled_keywords.get(keyword, True)))
+            elif key in _active_keyword_state:
+                object.__setattr__(rule, "keywords", _active_keyword_state[key])
+            base_weight = _active_weight_state.setdefault(key, rule.weight)
+            try:
+                object.__setattr__(rule, "weight", max(0.1, min(3.0, float(weight_map.get(key, base_weight)))))
+            except (TypeError, ValueError):
+                object.__setattr__(rule, "weight", base_weight)
+            if key not in _active_pattern_state:
+                _active_pattern_state[key] = rule.patterns
+            baseline_patterns = _active_pattern_state[key]
+            enabled = enabled_map.get(key)
+            if isinstance(enabled, dict):
+                active_patterns = list(pattern for pattern in baseline_patterns if enabled.get(pattern, True))
+                for pattern in valid_added.get(key, []):
+                    if enabled.get(pattern, True) and pattern not in active_patterns:
+                        active_patterns.append(pattern)
+                object.__setattr__(rule, "patterns", tuple(active_patterns))
+            else:
+                object.__setattr__(rule, "patterns", baseline_patterns)
+
+
+_apply_active_rules()
 SEMANTIC_AGREE_MIN = 0.50
 SEMANTIC_AGREE_MARGIN = 0.10
 SEMANTIC_AGREE_BONUS = 0.40
 SEMANTIC_ONLY_MIN = 0.65
 SEMANTIC_ONLY_MARGIN = 0.15
-# 语义单独接管只允许盖过「弱规则命中」（低于该分数）：单个关键词 0.55×权重 这类
-# 证据不足以锁定分支时，让语义选更可信的分支；强规则命中（≥0.72）保持优先。
 SEMANTIC_OVERRIDE_MAX_RULE = 0.72
+
+
+def install_active_config(config: dict[str, Any]) -> None:
+    """Validate, atomically install and immediately apply an active RDM configuration."""
+    global _active_pattern_state, _active_keyword_state, _active_weight_state, _applied_config_key
+    rdm_store.save_active(config, backup=True)
+    _active_pattern_state = {}
+    _active_keyword_state = {}
+    _active_weight_state = {}
+    _applied_config_key = None
+    _apply_active_rules()
 
 
 def _semantic_scores(label: str, text: str) -> dict[str, float]:
@@ -298,6 +393,7 @@ def make_classifier(rules: list[Rule], label: str, semantic: bool = False) -> Cl
     """
 
     def classify(text: str) -> Decision:
+        _apply_active_rules()
         scored: list[tuple[float, str, list[str]]] = []
         sem = _semantic_scores(label, text) if semantic else {}
         sem_top_label, sem_top, sem_runner = "", 0.0, 0.0
@@ -320,23 +416,23 @@ def make_classifier(rules: list[Rule], label: str, semantic: bool = False) -> Cl
                     # 语义必须「明确认同」这一支（概率 ≥ 0.50 且是该节点第一名、
                     # 领先第二名 ≥ 0.10）才加分，避免模糊概率把两个分支顶到几乎打平。
                     if (
-                        s >= SEMANTIC_AGREE_MIN
+                        s >= _config_value("agree_min", SEMANTIC_AGREE_MIN)
                         and sem_top_label == rule.name
-                        and (sem_top - sem_runner) >= SEMANTIC_AGREE_MARGIN
+                        and (sem_top - sem_runner) >= _config_value("agree_margin", SEMANTIC_AGREE_MARGIN)
                     ):
-                        score = min(1.0, score + SEMANTIC_AGREE_BONUS * s)
+                        score = min(1.0, score + _config_value("agree_bonus", SEMANTIC_AGREE_BONUS) * s)
                         note = f"语义 {s:.2f}"
                 elif (
                     not blocked
                     and sem_top_label == rule.name
-                    and sem_top >= SEMANTIC_ONLY_MIN
-                    and (sem_top - sem_runner) >= SEMANTIC_ONLY_MARGIN
+                    and sem_top >= _config_value("only_min", SEMANTIC_ONLY_MIN)
+                    and (sem_top - sem_runner) >= _config_value("only_margin", SEMANTIC_ONLY_MARGIN)
                 ):
                     sem_score = min(0.95, 0.50 + 0.55 * sem_top)
                     # 规则完全没命中 → 语义兜底；仅有弱规则命中（<0.72）时，
                     # 语义若明显更可信也可以接管；强规则命中或 veto 生效则不可。
                     if not has_rule_hit or (
-                        best_rule_score < SEMANTIC_OVERRIDE_MAX_RULE and sem_score > best_rule_score
+                        best_rule_score < _config_value("override_max_rule", SEMANTIC_OVERRIDE_MAX_RULE) and sem_score > best_rule_score
                     ):
                         score = sem_score
                         note = f"语义判定 {sem_top:.2f}"
@@ -355,7 +451,7 @@ def make_classifier(rules: list[Rule], label: str, semantic: bool = False) -> Cl
         score, name, hits = scored[0]
         runner_up = scored[1][0] if len(scored) > 1 else 0.0
         # 与其它候选差距很小说明纠结，降低置信度，让上层有机会升级。
-        if score - runner_up < 0.08 and runner_up > 0:
+        if score - runner_up < float(load_active_config().get("confidence_margin", 0.08)) and runner_up > 0:
             score = round(max(0.35, score - 0.18), 3)
         return Decision(
             choice=name, confidence=score,
@@ -433,8 +529,10 @@ DEFAULT_THRESHOLD = 0.72
 
 
 def decide(text: str, tree: DecisionNode | None = None,
-           threshold: float = DEFAULT_THRESHOLD) -> Decision:
+           threshold: float | None = None) -> Decision:
     """沿决策树递归下降；任一层信心不足就立即升级到 LLM。"""
+    _apply_active_rules()
+    threshold = float(load_active_config().get("threshold", DEFAULT_THRESHOLD)) if threshold is None else threshold
     node = tree or DEFAULT_TREE
     path: list[str] = []
     args: dict[str, Any] = {}
@@ -465,7 +563,7 @@ def decide(text: str, tree: DecisionNode | None = None,
         current = current.children[local.choice]
 
 
-def trace(text: str, threshold: float = DEFAULT_THRESHOLD) -> str:
+def trace(text: str, threshold: float | None = None) -> str:
     """把决策过程渲染成一行可读文本，方便日志和 stream 展示。"""
     d = decide(text, threshold=threshold)
     arrow = " → ".join(d.path + [d.choice])
@@ -481,7 +579,7 @@ LLM_DECISION_TOKENS = 800
 SYSTEM1_DECISION_MS = 0.05
 
 
-def estimate_savings(cases: list[str], threshold: float = DEFAULT_THRESHOLD) -> dict[str, Any]:
+def estimate_savings(cases: list[str], threshold: float | None = None) -> dict[str, Any]:
     """对比「每个决策都问 LLM」和「RDM 按需升级」的开销。"""
     decisions = [decide(c, threshold=threshold) for c in cases]
     handled = [d for d in decisions if not d.escalated]
