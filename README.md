@@ -129,8 +129,45 @@ python prompt_ga.py --judge mock --quick
 出现该提示时说明题目没有区分度，此时的进化结果参考价值有限。
 
 产物写到 `data/prompt_evolution/runs/<时间戳>-<模式>/`，含 `config.json`、
-`history.json`、`best.json` 和可读的 `report.md`。这一版**不会自动改写线上提示词**，
-需要人工审阅后把 `report.md` 里的 prompt 贴回 `tools/__init__.py` 的 `SkillMeta.system_prompt`。
+`history.json`、`best.json` 和可读的 `report.md`。`prompt_ga.py` 只负责产出候选，
+本身不会改写线上提示词；让候选生效走下面的受控自我改进闭环，或人工审阅后把
+`report.md` 里的 prompt 贴回 `tools/__init__.py` 的 `SkillMeta.system_prompt`。
+
+## 受控自我改进闭环
+
+把「发现问题 → 生成候选 → 评估门禁 → 晋升生效 → 回滚」串成一个可审计的循环：
+
+```bash
+# 1. 线上失败案例写进评估集（发现问题）
+python self_improve.py record-failure "这个网页讲了什么 https://example.com/a" \
+  --expect-tool web_browse --note "线上答成了天气"
+
+# 2. 跑一轮完整闭环：GA 生成候选 → 门禁 → 晋升或驳回（真实判分，会调用模型）
+python self_improve.py loop --judge rule --pop 8 --gen 5
+
+# 或对已有 prompt_ga 运行结果单独做门禁并决定是否晋升
+python self_improve.py promote --run-dir latest --judge rule
+
+# 3. 线上效果变差时回滚（默认退回上一版本；--to none 停用行为偏好层，切回基础提示词）
+python self_improve.py rollback
+python self_improve.py rollback --to none
+
+# 查看当前生效版本、行为偏好层与审计记录
+python self_improve.py status
+```
+
+门禁规则（任一不通过即驳回，线上保持原版本）：
+
+1. 候选基因组只能由 `prompt_ga` 预先写好的等位基因组合而成，不能发明新说法；
+2. 回归测试全部通过：`test_skill_routing.py`、`test_agent.py --unit`、`test_rag.py --unit`；
+3. 评估集分数比当前生效版本至少高 `--min-delta`（默认 0.01），且评估无报错；
+4. `mock` 模拟分数不能作为晋升依据（演示需显式加 `--allow-mock`），真实晋升用 `rule`/`llm`。
+
+晋升后，`prompt_store.py` 会把活跃的「行为偏好层」拼接到 `utility-skill` 和 `reader-skill`
+的系统提示词后面（`chat_session.get_system_prompt()` 读取，按文件 mtime 缓存，
+独立进程晋升后无需重启即生效），基础提示词和可视化指令保持不变。版本仓库、审计历史与
+每轮闭环记录保存在 `data/self_improve/`（可用环境变量 `SELF_IMPROVE_DIR` 改位置），
+随时可以 `rollback` 退回上一版本。
 
 ## 递归决策模型 (RDM)
 

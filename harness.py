@@ -5,6 +5,7 @@ import asyncio
 import hashlib
 import json
 import os
+import re
 import sqlite3
 import time
 import uuid
@@ -15,14 +16,50 @@ from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, Field
 
 router = APIRouter(prefix="/api/harness", tags=["Personal Agent"])
+
+
+def _env_int(name: str, default: int, minimum: int = 0) -> int:
+    try:
+        value = int(os.getenv(name, str(default)))
+    except (TypeError, ValueError):
+        value = default
+    return max(minimum, value)
+
+
 DB_PATH = os.getenv("HARNESS_DB_PATH", os.path.join(os.path.dirname(__file__), "data", "harness.sqlite3"))
-BATCH_WINDOW_SECONDS = max(2, int(os.getenv("HARNESS_BATCH_WINDOW_SECONDS", "12")))
-DAILY_CALL_BUDGET = max(0, int(os.getenv("HARNESS_DAILY_CALL_BUDGET", "20")))
-MAX_QUEUED_EVENTS = max(1, int(os.getenv("HARNESS_MAX_QUEUED_EVENTS", "1000")))
+BATCH_WINDOW_SECONDS = _env_int("HARNESS_BATCH_WINDOW_SECONDS", 12, 2)
+DAILY_CALL_BUDGET = _env_int("HARNESS_DAILY_CALL_BUDGET", 20)
+MAX_QUEUED_EVENTS = _env_int("HARNESS_MAX_QUEUED_EVENTS", 1000, 1)
+PROCESSING_TIMEOUT_SECONDS = _env_int("HARNESS_PROCESSING_TIMEOUT_SECONDS", 900, 60)
 MAX_BATCH_EVENTS = 20
 _event_processing_lock: asyncio.Lock | None = None
 _worker: asyncio.Task | None = None
 _task_workers: dict[str, asyncio.Task] = {}
+
+
+def _file_snapshot(path: str, recursive: bool = False) -> dict[str, Any]:
+    target = Path(path).expanduser()
+    if not target.exists():
+        return {"exists": False, "kind": "missing", "mtime": None, "size": 0, "files": 0}
+    if target.is_file():
+        stat = target.stat()
+        return {"exists": True, "kind": "file", "mtime": stat.st_mtime, "size": stat.st_size, "files": 1}
+    if not recursive:
+        stat = target.stat()
+        return {"exists": True, "kind": "directory", "mtime": stat.st_mtime, "size": 0, "files": 0}
+    total_size = 0
+    files = 0
+    latest_mtime = target.stat().st_mtime
+    for item in target.rglob("*"):
+        try:
+            if item.is_file():
+                stat = item.stat()
+                total_size += stat.st_size
+                files += 1
+                latest_mtime = max(latest_mtime, stat.st_mtime)
+        except OSError:
+            continue
+    return {"exists": True, "kind": "directory", "mtime": latest_mtime, "size": total_size, "files": files}
 
 
 def _connect() -> sqlite3.Connection:
@@ -35,7 +72,7 @@ def _connect() -> sqlite3.Connection:
     CREATE TABLE IF NOT EXISTS harness_events (
       id TEXT PRIMARY KEY, source TEXT NOT NULL, content TEXT NOT NULL,
       priority INTEGER NOT NULL, fingerprint TEXT NOT NULL, status TEXT NOT NULL,
-      created_at REAL NOT NULL, processed_at REAL, result TEXT, call_mode TEXT DEFAULT ''
+      created_at REAL NOT NULL, processing_at REAL, processed_at REAL, result TEXT, call_mode TEXT DEFAULT ''
     );
     CREATE INDEX IF NOT EXISTS idx_harness_events_queue ON harness_events(status, priority DESC, created_at ASC);
     CREATE TABLE IF NOT EXISTS harness_signals (
@@ -79,6 +116,29 @@ def _connect() -> sqlite3.Connection:
       FOREIGN KEY(event_id) REFERENCES harness_events(id) ON DELETE CASCADE
     );
     CREATE INDEX IF NOT EXISTS idx_candidates_status ON harness_candidates(status, created_at DESC);
+    CREATE TABLE IF NOT EXISTS harness_rules (
+      id TEXT PRIMARY KEY, instruction TEXT NOT NULL, action TEXT NOT NULL,
+      keywords_json TEXT NOT NULL DEFAULT '[]', sources_json TEXT NOT NULL DEFAULT '[]',
+      enabled INTEGER NOT NULL DEFAULT 1, confirmed INTEGER NOT NULL DEFAULT 0,
+      created_at REAL NOT NULL, updated_at REAL NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_rules_enabled ON harness_rules(enabled, confirmed, updated_at DESC);
+    CREATE TABLE IF NOT EXISTS harness_guidelines (
+      id TEXT PRIMARY KEY, version INTEGER NOT NULL, specific_json TEXT NOT NULL DEFAULT '[]',
+      clues_json TEXT NOT NULL DEFAULT '[]', change_note TEXT NOT NULL DEFAULT '', created_at REAL NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_guidelines_version ON harness_guidelines(version DESC);
+    CREATE TABLE IF NOT EXISTS harness_proactive_outputs (
+      id TEXT PRIMARY KEY, event_id TEXT, action TEXT NOT NULL, content TEXT NOT NULL,
+      created_at REAL NOT NULL, reviewed_at REAL, feedback_json TEXT NOT NULL DEFAULT '{}',
+      delivered_at REAL
+    );
+    CREATE INDEX IF NOT EXISTS idx_proactive_outputs_created ON harness_proactive_outputs(created_at DESC);
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_proactive_output_event ON harness_proactive_outputs(event_id) WHERE event_id IS NOT NULL;
+    CREATE TABLE IF NOT EXISTS harness_learning_runs (
+      id TEXT PRIMARY KEY, guideline_version INTEGER NOT NULL, exchange_count INTEGER NOT NULL,
+      status TEXT NOT NULL, change_note TEXT NOT NULL DEFAULT '', error TEXT NOT NULL DEFAULT '', created_at REAL NOT NULL
+    );
     CREATE TABLE IF NOT EXISTS harness_tasks (
       id TEXT PRIMARY KEY, title TEXT NOT NULL, prompt TEXT NOT NULL, status TEXT NOT NULL,
       progress INTEGER NOT NULL DEFAULT 0, current_step TEXT NOT NULL DEFAULT '',
@@ -96,7 +156,18 @@ def _connect() -> sqlite3.Connection:
       created_at REAL NOT NULL, read_at REAL,
       FOREIGN KEY(item_id) REFERENCES followup_items(id) ON DELETE CASCADE
     );
+    CREATE TABLE IF NOT EXISTS harness_watch_paths (
+      id TEXT PRIMARY KEY, path TEXT NOT NULL UNIQUE, label TEXT NOT NULL DEFAULT '',
+      recursive INTEGER NOT NULL DEFAULT 0, snapshot_json TEXT NOT NULL DEFAULT '{}',
+      enabled INTEGER NOT NULL DEFAULT 1, created_at REAL NOT NULL, updated_at REAL NOT NULL
+    );
     """)
+    columns = {row["name"] for row in conn.execute("PRAGMA table_info(harness_events)").fetchall()}
+    if "processing_at" not in columns:
+        conn.execute("ALTER TABLE harness_events ADD COLUMN processing_at REAL")
+    output_columns = {row["name"] for row in conn.execute("PRAGMA table_info(harness_proactive_outputs)").fetchall()}
+    if "delivered_at" not in output_columns:
+        conn.execute("ALTER TABLE harness_proactive_outputs ADD COLUMN delivered_at REAL")
     return conn
 
 
@@ -109,6 +180,12 @@ class EventInput(BaseModel):
 
 class ProcessInput(BaseModel):
     force: bool = False
+
+
+class WatchPathInput(BaseModel):
+    path: str = Field(min_length=1, max_length=1000)
+    label: str = Field(default="", max_length=180)
+    recursive: bool = False
 
 
 class SignalInput(BaseModel):
@@ -164,6 +241,33 @@ class CandidateDecision(BaseModel):
     priority: int | None = Field(default=None, ge=1, le=3)
 
 
+class RuleInput(BaseModel):
+    instruction: str = Field(min_length=3, max_length=1000)
+
+
+class ProactiveFeedbackInput(BaseModel):
+    output_id: str = Field(min_length=1, max_length=120)
+    reply: str = Field(min_length=1, max_length=4000)
+
+
+class RuleConfirm(BaseModel):
+    instruction: str = Field(min_length=3, max_length=1000)
+    action: str = Field(pattern="^(tell_now|follow_up|silent)$")
+    keywords: list[str] = Field(min_length=1, max_length=20)
+    sources: list[str] = Field(default_factory=list, max_length=20)
+
+
+class RulePatch(BaseModel):
+    enabled: bool | None = None
+
+
+class GuidelineOutput(BaseModel):
+    specific: list[str] = Field(default_factory=list, max_length=20)
+    removed_rules: list[str] = Field(default_factory=list, max_length=40)
+    clues: list[dict[str, Any]] = Field(default_factory=list, max_length=20)
+    change_note: str = Field(default="", max_length=2000)
+
+
 class FollowupPatch(BaseModel):
     title: str | None = Field(default=None, min_length=1, max_length=240)
     details: str | None = Field(default=None, max_length=12000)
@@ -188,8 +292,164 @@ def _daily_calls(conn: sqlite3.Connection) -> int:
     return int(row["n"])
 
 
+def _parse_rule_instruction(instruction: str) -> dict[str, Any]:
+    text = instruction.strip()
+    lowered = text.casefold()
+    if any(word in text for word in ("不要打扰", "别打扰", "静默", "不提醒", "忽略", "保持安静")):
+        action = "silent"
+    elif any(word in text for word in ("立即提醒", "马上提醒", "立刻通知", "立即通知", "马上告诉")):
+        action = "tell_now"
+    elif any(word in text for word in ("稍后提醒", "安排跟进", "之后提醒", "提醒我跟进", "加入待办")):
+        action = "follow_up"
+    else:
+        action = "follow_up"
+
+    # Extract explicit phrases after common condition markers; keep parsing reviewable.
+    candidates: list[str] = []
+    quoted = re.findall(r"[\"'“「『]([^\"'”」』]{1,80})[\"'”」』]", text)
+    candidates.extend(quoted)
+    for pattern in (r"(?:包含|提到|出现|涉及|关键词(?:是|为)?)[：:\s]*([^，。；;]+)", r"(?:来自|来源于|在)(?:于)?\s*([\w\-\u4e00-\u9fff]{2,40})(?:的)?(?:邮件|群聊|日历|消息|通知)?"):
+        candidates.extend(re.findall(pattern, text))
+    stop = ("的邮件", "邮件", "群聊", "日历", "消息", "通知", "立即提醒我", "马上提醒我", "提醒我", "时", "就", "则", "所有", "任何")
+    keywords = []
+    for candidate in candidates:
+        value = candidate.strip(" \t，。；;、")
+        value = re.sub(r"^(?:我|以后|所有|任何|来自|来源于|在)+", "", value)
+        for suffix in stop:
+            value = value.replace(suffix, " ")
+        parts = re.split(r"[,，、/|和与或]", value)
+        for part in parts:
+            part = part.strip()
+            if len(part) >= 2 and part not in keywords:
+                keywords.append(part[:80])
+    # Natural-language instruction without an explicit condition marker gets an editable keyword guess.
+    if not keywords:
+        cleaned = re.sub(r"(?:请|帮我|以后|如果|当|凡是|遇到|出现|提到|包含|就|则|请|不要打扰|别打扰|静默|不提醒|忽略|立即提醒|马上提醒|立刻通知|稍后提醒|安排跟进|之后提醒|提醒我跟进|加入待办)", " ", text)
+        keywords = [p.strip() for p in re.split(r"[,，、;；\s]+", cleaned) if len(p.strip()) >= 2][:8]
+    known_sources = ("email", "邮件", "群聊", "微信", "企业微信", "日历", "calendar", "钉钉", "slack", "文件", "camera", "摄像头", "眼镜", "system")
+    sources = [source for source in known_sources if source.casefold() in lowered]
+    return {"instruction": text, "action": action, "keywords": keywords[:20], "sources": list(dict.fromkeys(sources)), "needsReview": True}
+
+
+def _match_learned_rule(rules: list[str], event: dict[str, Any]) -> dict[str, str] | None:
+    content = event["content"].casefold()
+    source = event["source"].casefold()
+    for rule in rules:
+        if "→" not in rule:
+            continue
+        condition, decision = (part.strip() for part in rule.rsplit("→", 1))
+        action = "tell_now" if any(x in decision.casefold() for x in ("remind directly", "tell now", "直接提醒", "立即提醒")) else "silent" if any(x in decision.casefold() for x in ("stay silent", "保持安静", "静默")) else "follow_up" if any(x in decision.casefold() for x in ("track for follow-up", "follow up", "跟进")) else ""
+        if not action:
+            continue
+        terms = [part.strip(" ，,、") for part in re.split(r"[,，、]+", condition) if part.strip()]
+        source_terms = [term for term in terms if any(label in term.casefold() for label in ("邮件", "mail", "群聊", "微信", "calendar", "日历", "会议", "slack", "钉钉"))]
+        content_terms = [term for term in terms if term not in source_terms and not re.search(r"(?:after|before|晚上|凌晨|早上|\d{1,2}:\d{2})", term, re.I)]
+        source_ok = not source_terms or any(term.casefold() in source for term in source_terms)
+        content_ok = not content_terms or any(term.casefold() in content for term in content_terms)
+        if source_ok and content_ok and (source_terms or content_terms):
+            return {"rule": rule, "action": action}
+    return None
+
+
+def _matching_rule(conn: sqlite3.Connection, event: dict[str, Any]) -> dict[str, Any] | None:
+    rows = conn.execute("SELECT * FROM harness_rules WHERE enabled=1 AND confirmed=1 ORDER BY updated_at DESC").fetchall()
+    content = event["content"].casefold()
+    source = event["source"].casefold()
+    matches = []
+    for row in rows:
+        keywords = json.loads(row["keywords_json"] or "[]")
+        sources = json.loads(row["sources_json"] or "[]")
+        keyword_hits = [word for word in keywords if word.casefold() in content]
+        source_hits = not sources or any(value.casefold() in source for value in sources)
+        if keyword_hits and source_hits:
+            matches.append((len(keyword_hits), row, keyword_hits))
+    if not matches:
+        return None
+    _, row, keyword_hits = max(matches, key=lambda item: (item[0], item[1]["updated_at"]))
+    return {"id": row["id"], "instruction": row["instruction"], "action": row["action"], "keywords": keyword_hits}
+
+
+def _save_guideline(conn: sqlite3.Connection, specific: list[str], clues: list[dict[str, Any]], note: str, created_at: float | None = None) -> int:
+    current = conn.execute("SELECT version,specific_json,clues_json FROM harness_guidelines ORDER BY version DESC LIMIT 1").fetchone()
+    version = int(current["version"]) + 1 if current else 1
+    conn.execute("INSERT INTO harness_guidelines(id,version,specific_json,clues_json,change_note,created_at) VALUES(?,?,?,?,?,?)",
+                 (str(uuid.uuid4()), version, json.dumps(specific[:20], ensure_ascii=False), json.dumps(clues[:20], ensure_ascii=False), note[:2000], created_at or time.time()))
+    return version
+
+
+def _latest_guideline(conn: sqlite3.Connection) -> tuple[int, list[str], list[dict[str, Any]]]:
+    row = conn.execute("SELECT version,specific_json,clues_json FROM harness_guidelines ORDER BY version DESC LIMIT 1").fetchone()
+    if not row:
+        return 0, [], []
+    return int(row["version"]), json.loads(row["specific_json"] or "[]"), json.loads(row["clues_json"] or "[]")
+
+
+def _direct_feedback_rule(reply: str) -> tuple[str, str] | None:
+    text = reply.strip()
+    if not any(marker in text for marker in ("以后", "今后", "从现在起", "从此", "这类", "这种", "这一类")):
+        return None
+    if any(marker in text for marker in ("不要提醒", "别提醒", "不必提醒", "别打扰", "保持安静", "静默")):
+        action = "stay silent"
+    elif any(marker in text for marker in ("稍后", "跟进", "待办", "之后提醒")):
+        action = "track for follow-up"
+    elif any(marker in text for marker in ("直接提醒", "立即提醒", "馬上提醒", "马上提醒", "告诉我", "通知我")):
+        action = "remind directly"
+    else:
+        return None
+    kind = text
+    for phrase in ("从现在起", "以后", "今后", "这类", "这种", "这一类", "都", "直接", "立即", "马上", "请", "记得", "提醒我", "告诉我", "通知我", "不要", "别", "不必", "保持安静", "静默", "稍后", "跟进", "待办", "之后"):
+        kind = kind.replace(phrase, " ")
+    kind = re.sub(r"[，。！？；：,.!?;]+", " ", kind)
+    kind = " ".join(kind.split()).strip()
+    if len(kind) < 2:
+        return None
+    return kind[:120], action
+
+
+def _store_proactive_feedback(conn: sqlite3.Connection, output_id: str, reply: str, now: float | None = None) -> dict[str, Any]:
+    timestamp = now or time.time()
+    output = conn.execute("SELECT * FROM harness_proactive_outputs WHERE id=?", (output_id,)).fetchone()
+    if not output:
+        raise HTTPException(404, "找不到对应的主动提醒记录")
+    if output["delivered_at"] is None:
+        raise HTTPException(409, "这条主动提醒尚未送达，不能作为学习反馈")
+    if output["reviewed_at"] is not None:
+        raise HTTPException(409, "这条主动提醒反馈已经记录")
+    conn.execute("UPDATE harness_proactive_outputs SET reviewed_at=?,feedback_json=? WHERE id=?", (timestamp, json.dumps({"reply": reply.strip()}, ensure_ascii=False), output_id))
+    direct = _direct_feedback_rule(reply)
+    version, specific, clues = _latest_guideline(conn)
+    if direct:
+        kind, action = direct
+        rewritten = [rule for rule in specific if kind.casefold() not in rule.casefold()]
+        rewritten.insert(0, f"{kind} → {action}")
+        version = _save_guideline(conn, rewritten, [clue for clue in clues if kind.casefold() not in str(clue.get("kind", "")).casefold()], f"用户明确要求：{reply.strip()}", timestamp)
+        return {"stored": True, "promoted": True, "version": version}
+    leaning = None
+    if any(word in reply for word in ("太晚", "太早", "这个时间", "现在不用", "暂时不用", "不用提醒", "没必要提醒", "不需要提醒")):
+        leaning = "stay_silent"
+    elif any(word in reply for word in ("应该早点", "早点告诉", "希望收到提醒", "有用", "及时提醒")):
+        leaning = "remind_directly"
+    elif any(word in reply for word in ("之后跟进", "帮我盯着", "稍后提醒", "继续跟踪")):
+        leaning = "track_for_follow_up"
+    if leaning:
+        matter = output["content"][:100]
+        old = next((clue for clue in clues if clue.get("matter") == matter or clue.get("kind") == matter), None)
+        if old and old.get("leaning") == leaning:
+            old["seen"] = int(old.get("seen", 1)) + 1
+            old["last_seen"] = time.strftime("%Y-%m-%d", time.localtime(timestamp))
+        else:
+            clues.insert(0, {"matter": matter, "kind": matter[:60], "time": None, "leaning": leaning, "seen": 1, "last_seen": time.strftime("%Y-%m-%d", time.localtime(timestamp))})
+        if old and old.get("seen", 0) >= 2:
+            action = {"stay_silent": "stay silent", "remind_directly": "remind directly", "track_for_follow_up": "track for follow-up"}[leaning]
+            specific.insert(0, f"{matter[:60]} → {action}")
+            clues = [clue for clue in clues if clue is not old]
+        version = _save_guideline(conn, specific, clues, f"从提醒反馈更新线索：{reply.strip()}", timestamp)
+        return {"stored": True, "promoted": bool(old and old.get("seen", 0) >= 2), "version": version}
+    return {"stored": True, "promoted": False, "version": version}
+
+
 def _decide_event(conn: sqlite3.Connection, event: dict[str, Any]) -> dict[str, Any]:
-    """Explainable system-1 decision using event text, memories and open follow-ups."""
+    """Explainable event decision using versioned user guidance, explicit rules and context."""
     content = event["content"].strip()
     lowered = content.casefold()
     all_memories = conn.execute("SELECT id,kind,title,summary,details FROM memory_entries WHERE confirmed=1 ORDER BY updated_at DESC LIMIT 100").fetchall()
@@ -206,8 +466,17 @@ def _decide_event(conn: sqlite3.Connection, event: dict[str, Any]) -> dict[str, 
     urgent_words = ("立即", "马上", "紧急", "尽快", "现在处理", "今天必须", "取消", "故障", "逾期")
     follow_words = ("截止", "之前", "前发", "记得", "跟进", "回复", "等待", "准备", "安排", "明天", "周五", "下周", "会议")
     silent_words = ("谢谢", "收到", "好的", "了解", "已完成", "不用了", "仅供参考")
+    guideline_version, guideline_rules, _ = _latest_guideline(conn)
+    learned = _match_learned_rule(guideline_rules, event)
+    rule = _matching_rule(conn, event)
     if event["priority"] >= 3 or any(word in content for word in urgent_words):
         action, reason = "tell_now", "事件标记为紧急，或包含需要立即处理的表达。"
+    elif learned:
+        action = learned["action"]
+        reason = f"命中版本 {guideline_version} 的用户提醒指南：{learned['rule']}。"
+    elif rule:
+        action = rule["action"]
+        reason = f"命中用户确认的动态规则“{rule['instruction']}”，关键词：{'、'.join(rule['keywords'])}。"
     elif any(word in content for word in silent_words) and not any(word in content for word in follow_words):
         action, reason = "silent", "内容像确认、感谢或已完成反馈，没有发现新的行动。"
     elif any(word in content for word in follow_words):
@@ -216,7 +485,7 @@ def _decide_event(conn: sqlite3.Connection, event: dict[str, Any]) -> dict[str, 
         action, reason = "silent", "当前没有检测到紧急性或明确后续动作。"
     if memory_ids:
         reason += f" 已匹配 {len(memory_ids)} 条已确认记忆：" + "、".join(row["title"] for row in memories[:3]) + "。"
-    return {"action": action, "reason": reason, "memory_ids": memory_ids}
+    return {"action": action, "reason": reason, "memory_ids": memory_ids, "rule_id": rule["id"] if rule else None}
 
 
 def _extract_candidates(conn: sqlite3.Connection, event: dict[str, Any], decision: dict[str, Any], created_at: float) -> None:
@@ -237,10 +506,15 @@ def _extract_candidates(conn: sqlite3.Connection, event: dict[str, Any], decisio
 
 def _send_due_reminders(conn: sqlite3.Connection, now: float | None = None) -> int:
     current = now or time.time()
-    due = conn.execute("SELECT id,title,due_at FROM followup_items WHERE status='open' AND due_at IS NOT NULL AND due_at<=? AND reminder_sent_at IS NULL", (current,)).fetchall()
+    due = conn.execute("SELECT id,title,details,due_at,source_event_id,priority FROM followup_items WHERE status='open' AND due_at IS NOT NULL AND due_at<=? AND reminder_sent_at IS NULL", (current,)).fetchall()
     for item in due:
+        notification_id = str(uuid.uuid4())
+        message = f"{item['title']} · 已到提醒时间"
         conn.execute("INSERT INTO harness_notifications(id,item_id,title,message,created_at) VALUES(?,?,?,?,?)",
-                     (str(uuid.uuid4()), item["id"], "跟进提醒", f"{item['title']} · 已到提醒时间", current))
+                     (notification_id, item["id"], "跟进提醒", message, current))
+        proactive_id = str(uuid.uuid4())
+        conn.execute("INSERT INTO harness_proactive_outputs(id,event_id,action,content,created_at,delivered_at) VALUES(?,?,?,?,?,?)",
+                     (proactive_id,item["source_event_id"],"tell_now",message,current,current))
         conn.execute("UPDATE followup_items SET reminder_sent_at=?,updated_at=? WHERE id=?", (current,current,item["id"]))
     return len(due)
 
@@ -250,6 +524,8 @@ def status() -> dict[str, Any]:
     with _connect() as conn:
         _send_due_reminders(conn)
         queued = conn.execute("SELECT COUNT(*) AS n FROM harness_events WHERE status='queued'").fetchone()["n"]
+        stale_before = time.time() - PROCESSING_TIMEOUT_SECONDS
+        conn.execute("UPDATE harness_events SET status='queued',processing_at=NULL WHERE status='processing' AND processed_at IS NULL AND processing_at<?", (stale_before,))
         recent = conn.execute("SELECT id,source,content,priority,status,created_at,processed_at,result,call_mode FROM harness_events ORDER BY created_at DESC LIMIT 30").fetchall()
         runs = conn.execute("SELECT id,event_count,priority,status,result,model_calls,input_chars,created_at FROM harness_runs ORDER BY created_at DESC LIMIT 20").fetchall()
         open_items = conn.execute("SELECT f.*,m.title AS memory_title FROM followup_items f LEFT JOIN memory_entries m ON m.id=f.memory_id ORDER BY CASE WHEN f.status='open' THEN 0 ELSE 1 END, f.due_at IS NULL, f.due_at ASC, f.updated_at DESC LIMIT 100").fetchall()
@@ -259,10 +535,71 @@ def status() -> dict[str, Any]:
         candidates = conn.execute("SELECT c.*,e.source AS event_source,e.content AS event_content FROM harness_candidates c LEFT JOIN harness_events e ON e.id=c.event_id WHERE c.status='pending' ORDER BY c.created_at DESC LIMIT 50").fetchall()
         tasks = conn.execute("SELECT * FROM harness_tasks ORDER BY created_at DESC LIMIT 50").fetchall()
         task_updates = conn.execute("SELECT * FROM harness_task_updates ORDER BY created_at DESC LIMIT 100").fetchall()
+        watch_paths = conn.execute("SELECT * FROM harness_watch_paths ORDER BY created_at DESC").fetchall()
+        guideline_version, guideline_rules, guideline_clues = _latest_guideline(conn)
         return {"queued": queued, "dailyCalls": _daily_calls(conn), "dailyBudget": DAILY_CALL_BUDGET,
                 "windowSeconds": BATCH_WINDOW_SECONDS, "queueLimit": MAX_QUEUED_EVENTS, "modelConfigured": bool(os.getenv("DEEPSEEK_API_KEY")),
                 "events": _dicts(recent), "runs": _dicts(runs), "items": _dicts(open_items),
-                "memories": _dicts(memories), "notifications": _dicts(notifications), "decisions": _dicts(decisions), "candidates": _dicts(candidates), "tasks": _dicts(tasks), "taskUpdates": _dicts(task_updates)}
+                "memories": _dicts(memories), "notifications": _dicts(notifications), "decisions": _dicts(decisions), "candidates": _dicts(candidates), "tasks": _dicts(tasks), "taskUpdates": _dicts(task_updates),
+                "rules": [{**dict(row), "keywords": json.loads(row["keywords_json"] or "[]"), "sources": json.loads(row["sources_json"] or "[]")} for row in conn.execute("SELECT * FROM harness_rules ORDER BY updated_at DESC LIMIT 100").fetchall()],
+                "guideline": {"version": guideline_version, "specific": guideline_rules, "clues": guideline_clues},
+                "learningRuns": _dicts(conn.execute("SELECT * FROM harness_learning_runs ORDER BY created_at DESC LIMIT 20").fetchall()),
+                "proactiveOutputs": _dicts(conn.execute("SELECT id,event_id,action,content,created_at,reviewed_at,delivered_at FROM harness_proactive_outputs ORDER BY created_at DESC LIMIT 30").fetchall()),
+                "watchPaths": _dicts(watch_paths)}
+
+
+@router.get("/watch-paths")
+def list_watch_paths() -> dict[str, Any]:
+    with _connect() as conn:
+        rows = conn.execute("SELECT * FROM harness_watch_paths ORDER BY created_at DESC").fetchall()
+    return {"watchPaths": _dicts(rows)}
+
+
+@router.post("/watch-paths")
+def add_watch_path(payload: WatchPathInput) -> dict[str, Any]:
+    target = str(Path(payload.path).expanduser().resolve())
+    snapshot = _file_snapshot(target, payload.recursive)
+    if not snapshot["exists"]:
+        raise HTTPException(422, "文件或目录不存在")
+    now = time.time()
+    watch_id = str(uuid.uuid4())
+    try:
+        with _connect() as conn:
+            conn.execute("INSERT INTO harness_watch_paths(id,path,label,recursive,snapshot_json,created_at,updated_at) VALUES(?,?,?,?,?,?,?)", (watch_id, target, payload.label.strip() or Path(target).name, int(payload.recursive), json.dumps(snapshot), now, now))
+    except sqlite3.IntegrityError:
+        raise HTTPException(409, "该路径已经在监听")
+    return {"ok": True, "watchPathId": watch_id, "snapshot": snapshot}
+
+
+@router.delete("/watch-paths/{watch_id}")
+def delete_watch_path(watch_id: str) -> dict[str, Any]:
+    with _connect() as conn:
+        cur = conn.execute("DELETE FROM harness_watch_paths WHERE id=?", (watch_id,))
+        if cur.rowcount == 0:
+            raise HTTPException(404, "监听路径不存在")
+    return {"ok": True}
+
+
+def _poll_watch_paths() -> int:
+    changed = 0
+    with _connect() as conn:
+        rows = conn.execute("SELECT * FROM harness_watch_paths WHERE enabled=1").fetchall()
+        for row in rows:
+            current = _file_snapshot(row["path"], bool(row["recursive"]))
+            previous = json.loads(row["snapshot_json"] or "{}")
+            if current == previous:
+                continue
+            now = time.time()
+            label = row["label"] or row["path"]
+            content = f"文件监听发现变化：{label} ({row['path']})；当前状态：{current}；之前状态：{previous}"
+            event_id = str(uuid.uuid4())
+            fp = _fingerprint("file_watch", content)
+            duplicate = conn.execute("SELECT id FROM harness_events WHERE fingerprint=? AND created_at>? ORDER BY created_at DESC LIMIT 1", (fp, now - 300)).fetchone()
+            if not duplicate:
+                conn.execute("INSERT INTO harness_events(id,source,content,priority,fingerprint,status,created_at) VALUES(?,?,?,?,?,'queued',?)", (event_id, "file_watch", content, 2, fp, now))
+                changed += 1
+            conn.execute("UPDATE harness_watch_paths SET snapshot_json=?,updated_at=? WHERE id=?", (json.dumps(current, ensure_ascii=False), now, row["id"]))
+    return changed
 
 
 @router.post("/events")
@@ -309,6 +646,67 @@ def add_signal(payload: SignalInput) -> dict[str, Any]:
             conn.execute("UPDATE harness_events SET status='failed',result=? WHERE id=?", ("signal metadata persistence failed", event_id))
         raise
     return {**event, "signalStored": True, "schemaVersion": 1}
+
+
+@router.post("/proactive/outputs")
+def record_proactive_output(payload: dict[str, Any]) -> dict[str, Any]:
+    event_id = str(payload.get("event_id") or "").strip() or None
+    action = str(payload.get("action") or "").strip()
+    content = str(payload.get("content") or "").strip()
+    if action not in {"tell_now", "follow_up", "silent"} or not content:
+        raise HTTPException(422, "主动提醒记录需要有效 action 和 content")
+    output_id = str(uuid.uuid4())
+    delivered_at = time.time() if payload.get("delivered") else None
+    with _connect() as conn:
+        conn.execute("INSERT INTO harness_proactive_outputs(id,event_id,action,content,created_at,delivered_at) VALUES(?,?,?,?,?,?)", (output_id,event_id,action,content,time.time(),delivered_at))
+    return {"ok": True, "outputId": output_id}
+
+
+@router.post("/proactive/feedback")
+def record_proactive_feedback(payload: ProactiveFeedbackInput) -> dict[str, Any]:
+    with _connect() as conn:
+        return _store_proactive_feedback(conn, payload.output_id, payload.reply)
+
+
+@router.post("/rules/parse")
+def parse_rule(payload: RuleInput) -> dict[str, Any]:
+    return _parse_rule_instruction(payload.instruction)
+
+
+@router.post("/rules")
+def create_rule(payload: RuleConfirm) -> dict[str, Any]:
+    if not any(value.strip() for value in payload.keywords):
+        raise HTTPException(422, "触发关键词不能为空")
+    rule_id, now = str(uuid.uuid4()), time.time()
+    keywords = list(dict.fromkeys(value.strip() for value in payload.keywords if value.strip()))
+    sources = list(dict.fromkeys(value.strip() for value in payload.sources if value.strip()))
+    with _connect() as conn:
+        conn.execute("INSERT INTO harness_rules(id,instruction,action,keywords_json,sources_json,enabled,confirmed,created_at,updated_at) VALUES(?,?,?,?,?,1,1,?,?)",
+                     (rule_id, payload.instruction.strip(), payload.action, json.dumps(keywords, ensure_ascii=False), json.dumps(sources, ensure_ascii=False), now, now))
+    return {"ok": True, "id": rule_id, "instruction": payload.instruction.strip(), "action": payload.action, "keywords": keywords, "sources": sources, "confirmed": True}
+
+
+@router.patch("/rules/{rule_id}")
+def update_rule(rule_id: str, payload: RulePatch) -> dict[str, Any]:
+    changes = payload.model_dump(exclude_unset=True)
+    if not changes:
+        return {"ok": True}
+    changes = {"enabled": int(value) if key == "enabled" else value for key, value in changes.items()}
+    changes["updated_at"] = time.time()
+    with _connect() as conn:
+        if not conn.execute("SELECT 1 FROM harness_rules WHERE id=?", (rule_id,)).fetchone():
+            raise HTTPException(404, "动态规则不存在")
+        conn.execute(f"UPDATE harness_rules SET {','.join(f'{key}=?' for key in changes)} WHERE id=?", (*changes.values(), rule_id))
+    return {"ok": True}
+
+
+@router.delete("/rules/{rule_id}")
+def delete_rule(rule_id: str) -> dict[str, Any]:
+    with _connect() as conn:
+        cur = conn.execute("DELETE FROM harness_rules WHERE id=?", (rule_id,))
+        if cur.rowcount == 0:
+            raise HTTPException(404, "动态规则不存在")
+    return {"ok": True}
 
 
 @router.get("/memories")
@@ -596,9 +994,112 @@ async def _summarize(events: list[dict[str, Any]]) -> tuple[str, int, str]:
     return response.choices[0].message.content or "模型未返回内容。", 1, f"llm:{tokens} tokens"
 
 
+def _learn_from_feedback_batch(conn: sqlite3.Connection, outputs: list[sqlite3.Row], now: float) -> dict[str, Any]:
+    _, specific, clues = _latest_guideline(conn)
+    changed = False
+    for output in outputs:
+        reply = json.loads(output["feedback_json"] or "{}").get("reply", "")
+        direct = _direct_feedback_rule(reply)
+        if direct:
+            continue
+        leaning = None
+        if any(word in reply for word in ("太晚", "太早", "这个时间", "现在不用", "暂时不用", "不用提醒", "没必要提醒", "不需要提醒")):
+            leaning = "stay_silent"
+        elif any(word in reply for word in ("應該早点", "应该早点", "早点告诉", "希望收到提醒", "有用", "及时提醒")):
+            leaning = "remind_directly"
+        elif any(word in reply for word in ("之后跟进", "帮我盯着", "稍后提醒", "继续跟踪")):
+            leaning = "track_for_follow_up"
+        if not leaning:
+            continue
+        matter = output["content"][:100]
+        clue = next((item for item in clues if item.get("matter") == matter), None)
+        if clue and clue.get("leaning") == leaning:
+            clue["seen"] = int(clue.get("seen", 1)) + 1
+            clue["last_seen"] = time.strftime("%Y-%m-%d", time.localtime(now))
+        else:
+            clue = {"matter": matter, "kind": matter[:60], "time": None, "leaning": leaning, "seen": 1, "last_seen": time.strftime("%Y-%m-%d", time.localtime(now))}
+            clues.insert(0, clue)
+        changed = True
+        if clue["seen"] >= 2:
+            action = {"stay_silent": "stay silent", "remind_directly": "remind directly", "track_for_follow_up": "track for follow-up"}[leaning]
+            specific = [rule for rule in specific if matter.casefold() not in rule.casefold()]
+            specific.insert(0, f"{matter[:60]} → {action}")
+            clues.remove(clue)
+    cutoff = time.time() - 14 * 86400
+    clues = [clue for clue in clues if _parse_date_epoch(str(clue.get("last_seen", ""))) >= cutoff][:20]
+    if changed:
+        return {"version": _save_guideline(conn, specific[:20], clues, "按主动提醒反馈更新", now), "specific": specific[:20], "clues": clues}
+    return {"version": _latest_guideline(conn)[0], "specific": specific[:20], "clues": clues}
+
+
+def _parse_date_epoch(value: str) -> float:
+    try:
+        return time.mktime(time.strptime(value, "%Y-%m-%d"))
+    except ValueError:
+        return 0
+
+
+async def run_daily_rule_learning(now: float | None = None) -> dict[str, Any]:
+    timestamp = now or time.time()
+    run_id = str(uuid.uuid4())
+    with _connect() as conn:
+        outputs = conn.execute("SELECT * FROM harness_proactive_outputs WHERE reviewed_at IS NOT NULL ORDER BY reviewed_at,id").fetchall()
+        if not outputs:
+            return {"status": "no_feedback", "exchangeCount": 0}
+        output_ids = [row["id"] for row in outputs]
+        conn.execute("INSERT INTO harness_learning_runs(id,guideline_version,exchange_count,status,created_at) VALUES(?,?,?,?,?)", (run_id,_latest_guideline(conn)[0],len(outputs),"running",timestamp))
+    try:
+        learned = await _learn_feedback_with_model([dict(row) for row in outputs], timestamp)
+        with _connect() as conn:
+            version = _save_guideline(conn, learned["specific"], learned["clues"], learned["change_note"], timestamp)
+            conn.execute("UPDATE harness_learning_runs SET guideline_version=?,status='completed',change_note=? WHERE id=?", (version,learned["change_note"],run_id))
+            conn.executemany("DELETE FROM harness_proactive_outputs WHERE id=? AND reviewed_at IS NOT NULL", [(output_id,) for output_id in output_ids])
+        return {"status": "completed", "version": version, "exchangeCount": len(outputs), "changeNote": learned["change_note"]}
+    except Exception as exc:
+        with _connect() as conn:
+            conn.execute("UPDATE harness_learning_runs SET status='failed',error=? WHERE id=?", (f"{type(exc).__name__}: {exc}",run_id))
+        return {"status": "failed", "exchangeCount": len(outputs), "error": str(exc)}
+
+
+async def _learn_feedback_with_model(outputs: list[dict[str, Any]], now: float) -> dict[str, Any]:
+    current_version, specific, clues = (0, [], [])
+    with _connect() as conn:
+        current_version, specific, clues = _latest_guideline(conn)
+    prompt = "你负责更新个人主动提醒指南。只学习用户对提醒方式和时机的反馈，不学习用户对事项内容本身的喜好。谢谢、做完、沉默和无关回复不算反馈。明确说‘以后/这类都…’则形成规则；含蓄反馈先存 clue，同类两次才升级。指南使用简体中文，格式为‘事项类别 → 直接提醒/稍后跟进/保持安静’。最多20条规则和20条clue；合并相似类别，冲突时保留较新的明确偏好。输出 JSON 对象，字段 specific、removed_rules、clues、change_note。clues 每项含 matter、kind、time、leaning（remind_directly/track_for_follow_up/stay_silent）、seen、last_seen。"
+    try:
+        from deepseek import chat_completion
+    except Exception as exc:
+        raise RuntimeError(f"规则学习模型不可用：{exc}") from exc
+    response = await chat_completion(messages=[{"role":"system","content":prompt},{"role":"user","content":json.dumps({"current_specific":specific,"current_clues":clues,"feedback":outputs},ensure_ascii=False)}],tools=[],temperature=0.1,max_tokens=1800,timeout=60)
+    try:
+        content = response.choices[0].message.content or "{}"
+    except (AttributeError, IndexError, TypeError) as exc:
+        raise ValueError("规则学习模型响应结构无效") from exc
+    try:
+        data = json.loads(content)
+    except json.JSONDecodeError:
+        match = re.search(r"\{[\s\S]*\}", content)
+        if not match:
+            raise ValueError("规则学习模型未返回 JSON")
+        data = json.loads(match.group(0))
+    if not isinstance(data, dict):
+        raise ValueError("规则学习模型 JSON 顶层必须是对象")
+    next_specific = data.get("specific", specific)
+    removed = data.get("removed_rules", [])
+    raw_clues = data.get("clues", clues)
+    if not isinstance(next_specific, list) or not isinstance(removed, list) or not isinstance(raw_clues, list):
+        raise ValueError("规则学习模型字段类型无效")
+    next_specific = [rule.strip() for rule in next_specific if isinstance(rule, str) and rule.strip()]
+    removed_rules = {rule for rule in removed if isinstance(rule, str)}
+    next_specific.extend(rule for rule in specific if rule not in removed_rules and rule not in next_specific)
+    valid_clues = [clue for clue in raw_clues if isinstance(clue, dict) and clue.get("matter") and clue.get("leaning") in {"remind_directly", "track_for_follow_up", "stay_silent"}]
+    return {"specific": next_specific[:20], "clues": valid_clues[:20], "change_note": str(data.get("change_note", ""))[:2000]}
+
+
 async def _process_events_unlocked(force: bool = False) -> dict[str, Any]:
     now = time.time()
     with _connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
         candidates = conn.execute("SELECT * FROM harness_events WHERE status='queued' AND (? OR created_at<=?) ORDER BY priority DESC, created_at ASC LIMIT ?", (1 if force else 0, now - BATCH_WINDOW_SECONDS, MAX_BATCH_EVENTS)).fetchall()
         if not candidates:
             return {"processed": False, "reason": "no_ready_events"}
@@ -609,7 +1110,7 @@ async def _process_events_unlocked(force: bool = False) -> dict[str, Any]:
             return {"processed": False, "reason": "daily_model_budget_exhausted", "dailyCalls": calls_used, "dailyBudget": DAILY_CALL_BUDGET}
         ids = [r["id"] for r in rows]
         placeholders = ",".join("?" for _ in ids)
-        conn.execute(f"UPDATE harness_events SET status='processing' WHERE id IN ({placeholders}) AND status='queued'", ids)
+        conn.execute(f"UPDATE harness_events SET status='processing',processing_at=? WHERE id IN ({placeholders}) AND status='queued'", (now, *ids))
     try:
         result, calls, mode = await _summarize(rows)
         status_value = "processed"
@@ -625,6 +1126,8 @@ async def _process_events_unlocked(force: bool = False) -> dict[str, Any]:
         for event in rows:
             decision = _decide_event(conn, event)
             decisions.append({"eventId": event["id"], **decision})
+            if decision["action"] == "tell_now":
+                conn.execute("INSERT OR IGNORE INTO harness_proactive_outputs(id,event_id,action,content,created_at,delivered_at) VALUES(?,?,?,?,?,?)", (str(uuid.uuid4()),event["id"],decision["action"],event["content"],finished,finished))
             _extract_candidates(conn, event, decision, finished)
             conn.execute("INSERT INTO harness_decisions(id,run_id,event_id,action,reason,memory_ids,created_at) VALUES(?,?,?,?,?,?,?)",
                          (str(uuid.uuid4()), run_id, event["id"], decision["action"], decision["reason"], json.dumps(decision["memory_ids"], ensure_ascii=False), finished))
@@ -653,9 +1156,14 @@ async def process_events(force: bool = False) -> dict[str, Any]:
 async def _worker_loop() -> None:
     while True:
         try:
+            _poll_watch_paths()
             await process_events()
             with _connect() as conn:
                 _send_due_reminders(conn)
+                pending_feedback = conn.execute("SELECT COUNT(*) FROM harness_proactive_outputs WHERE reviewed_at IS NOT NULL").fetchone()[0]
+                latest_learning = conn.execute("SELECT created_at FROM harness_learning_runs ORDER BY created_at DESC LIMIT 1").fetchone()
+            if pending_feedback and (not latest_learning or time.time() - latest_learning["created_at"] >= 86400):
+                await run_daily_rule_learning()
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -670,6 +1178,11 @@ def mark_notification_read(notification_id: str) -> dict[str, Any]:
         if cur.rowcount == 0 and not conn.execute("SELECT 1 FROM harness_notifications WHERE id=?", (notification_id,)).fetchone():
             raise HTTPException(404, "提醒不存在")
     return {"ok": True}
+
+
+@router.post("/learning/run")
+async def learning_run() -> dict[str, Any]:
+    return await run_daily_rule_learning()
 
 
 @router.post("/process")

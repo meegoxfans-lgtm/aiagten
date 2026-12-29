@@ -20,7 +20,7 @@ import type { UploadedFile, StructuredRequest, AtReference } from './types'
 
 export default function App() {
     const [view, setView] = useState<View>('chat')
-    const [mode, setMode] = useState('utility-skill')
+    const [mode, setMode] = useState('auto')
     const [clientIP, setClientIP] = useState<string | null>(null)
     const [uploadedFiles, setUploadedFiles] = useState<UploadedFile[]>([])
     const [atRefs, setAtRefs] = useState<AtReference[]>(atReferences)

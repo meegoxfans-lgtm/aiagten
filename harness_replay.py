@@ -51,6 +51,7 @@ def build_replay() -> list[dict[str, Any]]:
 
 async def run(live_model: bool) -> dict[str, Any]:
     signals = sorted(build_replay(), key=lambda signal: signal["occurred_at"])
+    previous_use_llm = os.environ.get("HARNESS_USE_LLM")
     if live_model:
         if not os.getenv("DEEPSEEK_API_KEY"):
             raise RuntimeError("--live-model 需要先配置 DEEPSEEK_API_KEY")
@@ -81,6 +82,10 @@ async def run(live_model: bool) -> dict[str, Any]:
                         "modality": signal["modality"], "priority": signal["priority"],
                         "call_mode": mode, "model_calls": calls, "latency_ms": round(elapsed_ms, 2)})
 
+    if previous_use_llm is None:
+        os.environ.pop("HARNESS_USE_LLM", None)
+    else:
+        os.environ["HARNESS_USE_LLM"] = previous_use_llm
     elapsed = time.perf_counter() - started
     scenarios: dict[str, dict[str, int]] = {}
     for result in results:

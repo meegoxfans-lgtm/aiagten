@@ -380,7 +380,46 @@ async def delete_conversation(conversation_id: str, session_id: str = ""):
 @app.get("/api/health")
 async def health():
     """健康检查"""
-    return {"status": "ok", "model": os.getenv("DEEPSEEK_MODEL", "deepseek-chat")}
+    from deepseek import MODEL
+    import prompt_store
+    return {"status": "ok", "model": MODEL, "promptVersion": prompt_store.get_active_version()}
+
+
+@app.get("/api/model")
+async def get_model_config():
+    """查询当前模型配置"""
+    from deepseek import _MODEL_PRESETS, API_BASE, MODEL, DISABLE_THINKING
+    active = next(
+        (pid for pid, cfg in _MODEL_PRESETS.items()
+         if cfg["api_base"] == API_BASE and cfg["model"] == MODEL),
+        "",
+    )
+    return {
+        "active": active,
+        "model": MODEL,
+        "baseUrl": API_BASE,
+        "disableThinking": DISABLE_THINKING,
+        "providers": [
+            {"id": pid, "label": cfg["label"], "model": cfg["model"]}
+            for pid, cfg in _MODEL_PRESETS.items()
+        ],
+    }
+
+
+@app.post("/api/model")
+async def switch_model(request: Request):
+    """运行时切换模型 (无需重启应用)"""
+    try:
+        body = await request.json()
+    except Exception:
+        return JSONResponse({"error": "请求解析失败"}, status_code=400)
+    provider = body.get("provider")
+    try:
+        from deepseek import set_model_config
+        info = set_model_config(provider)
+        return {"ok": True, **info}
+    except ValueError as e:
+        return JSONResponse({"error": str(e)}, status_code=400)
 
 
 if __name__ == "__main__":
