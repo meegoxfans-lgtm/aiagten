@@ -138,6 +138,118 @@ def _list_version_plans() -> list[dict[str, str]]:
     return list_available_version_plans()
 
 
+def _workflow_profile(context: dict[str, Any], user_text: str = "") -> str | None:
+    """Select one bounded profile from explicit metadata or a conservative local estimate."""
+    raw = context.get("workflowProfile") or context.get("workflow_profile")
+    if raw in {"eco", "balanced", "pro"}:
+        return raw
+    complexity = context.get("taskComplexity") or context.get("task_complexity")
+    if isinstance(complexity, (int, float)):
+        return "pro" if complexity >= 0.75 else "balanced" if complexity >= 0.35 else "eco"
+    if complexity in {"simple", "normal", "complex"}:
+        return {"simple": "eco", "normal": "balanced", "complex": "pro"}[complexity]
+    text = user_text.strip()
+    if not text:
+        return None
+    score = min(1.0, len(text) / 1200)
+    score += 0.25 * sum(marker in text.lower() for marker in ("分析", "比较", "研究", "方案", "多步骤", "深度", "代码库", "架构"))
+    score += 0.15 * sum(marker in text for marker in ("并且", "同时", "然后", "最后"))
+    return "pro" if score >= 0.75 else "balanced" if score >= 0.35 else "eco"
+
+
+async def _try_workflow_entry(session: ChatSession, lifecycle: StreamLifecycle, context: dict[str, Any]) -> bool:
+    """Run the selected bounded workflow profile and stream its final Agent output."""
+    messages = session.get_messages()
+    user_text = ""
+    for msg in reversed(messages):
+        if msg.get("role") == "user":
+            user_text = str(msg.get("content") or "")
+            break
+    has_profile = (context.get("workflowProfile") or context.get("workflow_profile")) in {"eco", "balanced", "pro"}
+    has_complexity = context.get("taskComplexity") is not None or context.get("task_complexity") is not None
+    auto_enabled = os.getenv("AGENT_WORKFLOW_ENABLED", "0").lower() in {"1", "true", "yes"}
+    if not (has_profile or has_complexity or auto_enabled):
+        return False
+    profile = _workflow_profile(context, user_text)
+    if profile is None:
+        return False
+    from workflow_engine import execute_workflow
+    import workflow_store
+
+    workflow = workflow_store.load_workflow(profile)
+    workflow_context = {"user_text": user_text, "skill_id": session.get_skill_id()}
+
+    async def runner(node: dict[str, Any], node_context: dict[str, Any]) -> Any:
+        if node.get("type") == "agent":
+            from workflow_engine import NodeResult
+            from tool_registry import tool_registry
+            allowed = list(node.get("tools", []))
+            if not allowed:
+                skill = skill_registry.get(session.get_skill_id())
+                allowed = list(skill.tool_names) if skill else []
+            specs = tool_registry.get_openai_tool_specs(allowed)
+            node_messages = [
+                {"role": "system", "content": str(node.get("system") or session.get_system_prompt())},
+                {"role": "user", "content": json.dumps({"task": node.get("prompt") or user_text, "context": node_context}, ensure_ascii=False, default=str)},
+            ]
+            usage_total = {"prompt_tokens": 0, "cached_tokens": 0, "uncached_prompt_tokens": 0, "completion_tokens": 0}
+            calls_used = 0
+            while True:
+                response = await session.invoke_model(messages=node_messages, tools=specs)
+                usage = getattr(response, "usage", None)
+                details = getattr(usage, "prompt_tokens_details", None) if usage else None
+                prompt_tokens = int(getattr(usage, "prompt_tokens", 0) or 0)
+                cached_tokens = int(getattr(details, "cached_tokens", 0) or 0)
+                usage_total["prompt_tokens"] += prompt_tokens
+                usage_total["cached_tokens"] += cached_tokens
+                usage_total["uncached_prompt_tokens"] += max(0, prompt_tokens - cached_tokens)
+                usage_total["completion_tokens"] += int(getattr(usage, "completion_tokens", 0) or 0)
+                message = response.choices[0].message
+                tool_calls = list(getattr(message, "tool_calls", None) or [])
+                max_calls = int(node.get("max_tool_calls", 3))
+                if not tool_calls:
+                    return NodeResult(message.content or "", usage_total)
+                if calls_used + len(tool_calls) > max_calls:
+                    return NodeResult(message.content or "工具调用达到工作流上限，任务停止。", usage_total)
+                node_messages.append({"role": "assistant", "content": message.content or "", "tool_calls": tool_calls})
+                for call in tool_calls:
+                    name = call.function.name
+                    try:
+                        args = json.loads(call.function.arguments or "{}")
+                        tool_result = await tool_registry.execute(name, args, context) if name in allowed else json.dumps({"error": "tool not allowed"})
+                    except Exception as exc:
+                        tool_result = json.dumps({"error": str(exc)}, ensure_ascii=False)
+                    node_messages.append({"role": "tool", "tool_call_id": call.id, "content": tool_result})
+                    calls_used += 1
+        if node.get("type") == "tool":
+            import tools  # noqa: F401
+            from tool_registry import tool_registry
+            return await tool_registry.execute(node.get("tool", ""), node.get("args", {}), context)
+        return node.get("value")
+
+    try:
+        result = await execute_workflow(workflow, workflow_context, runner=runner)
+    except Exception as exc:
+        lifecycle.write_chunk(create_recovering_chunk(
+            f"工作流执行失败，正在回退到常规回答：{str(exc)[:160]}", 1, 1,
+        ))
+        await _fallback_to_direct_answer(session, lifecycle)
+        return True
+    if result.get("status") != "completed":
+        lifecycle.write_chunk(create_recovery_fallback_chunk(
+            "工作流未能完整执行，正在回退到常规回答", "direct-answer",
+        ))
+        await _fallback_to_direct_answer(session, lifecycle)
+        return True
+    final = result.get("outputs", {}).get(workflow.get("output_node", "answer"))
+    if final is None and result.get("outputs"):
+        final = next(reversed(result["outputs"].values()))
+    if final is not None:
+        lifecycle.write_chunk(create_text_chunk(str(final)))
+    lifecycle.emit_done_once()
+    return True
+
+
 async def orchestrate_chat(
     session: ChatSession,
     writer: StreamWriter,
@@ -154,6 +266,10 @@ async def orchestrate_chat(
         try:
             # ── Agent 受控分支 (最优先) ──
             if await _try_agent_entry(session, writer, lifecycle, context):
+                lifecycle.close()
+                return
+
+            if await _try_workflow_entry(session, lifecycle, context):
                 lifecycle.close()
                 return
 

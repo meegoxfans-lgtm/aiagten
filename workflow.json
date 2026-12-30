@@ -1,0 +1,20 @@
+{
+  "id": "personal-agent-balanced",
+  "version": 1,
+  "profile": "balanced",
+  "max_nodes": 4,
+  "max_hops": 4,
+  "max_total_tokens": 6000,
+  "nodes": [
+    {
+      "id": "answer",
+      "type": "agent",
+      "prompt": "完成用户任务并清楚说明结果。仅在确实需要时使用当前工作流节点允许的工具。",
+      "tools": [],
+      "max_tool_calls": 3,
+      "max_tokens": 1200,
+      "max_retries": 1,
+      "timeout_seconds": 90
+    }
+  ]
+}
