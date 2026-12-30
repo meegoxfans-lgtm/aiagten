@@ -468,10 +468,27 @@ python worker.py --arq     # ARQ Worker 模式（TASK_BROKER=arq，需 Redis）
 - `/harness` 和 React 主页面复用 `static/system-events.js`，按任务 ID 更新进度并展示即时提醒和汇总。连接异常时才启动 5 秒兜底轮询，原生 `EventSource` 重连后停止轮询并补查一次当前状态。每个页面最多一条连接，暂未实现多标签共用；
 - 回归验证：`python test_event_stream.py`（含独立进程写入 → WAL → Web SSE 200ms 增量读的跨进程用例）。
 
+## Harness 多数据源
+
+服务启动后，在项目目录中运行以下命令。采集器默认直连 `http://127.0.0.1:8000/api/harness/signals`；如服务使用其他端口，在子命令前加 `--url http://127.0.0.1:8013`，也可设置 `HARNESS_API_URL`。
+
+```bash
+python harness_sensor.py message                        # 手动输入一条消息
+python harness_sensor.py clipboard                      # 只读一次，输入 yes 才发送
+python harness_sensor.py log ./app.log                  # 只预览符合条件的数量，不发送
+python harness_sensor.py log ./app.log --send           # 提交最近 5 条符合条件的告警
+```
+
+日志只读取明确指定的单个 UTF-8 文件末尾 64 KiB，默认最多选 5 条完整告警行，不扫描目录或后台轮询。采集器会拦截部分常见密码、密钥和令牌格式，但无法识别所有敏感信息；不要选择包含客户信息或凭据的整份日志。剪贴板无需额外依赖包，但 Python 必须带 Tk 且能访问桌面。
+
+其他本机程序可向 `POST /api/harness/signals` 发送 JSON，例如 `{"source":"my_program","modality":"system","event_type":"job_completed","content":"离线任务完成","priority":1,"event_id":"job-123"}`。重试请复用稳定的 `event_id`；`signalStored: true` 表示已保存，`duplicate: true` 表示接口判定为重复。这个接口用于本机集成，不应把未经鉴权的入口直接暴露给公网。邮件、日历及聊天平台尚未接入。
+
 ## 统一进化总控
 
 - `python evolution.py status`：查看 Prompt、RDM 和 Workflow 三档的有效版本、父版本与最近一次晋升/回滚。
 - `python evolution.py loop --target rdm`：只运行 RDM；`python evolution.py loop --target all --workflow-report path/to/report.json` 按 Prompt → RDM → Workflow 运行。也可用 `--workflow-cases path/to/cases.json --workflow-evaluator module:function` 生成新 GA 结果；评估器必须是本地可信模块，返回含分数、实际成本和工作流执行结果的记录。缺少 Workflow 输入时不启动全量循环。定时任务可配置 `EVOLUTION_WORKFLOW_REPORT`，或同时配置 `EVOLUTION_WORKFLOW_CASES` 和 `EVOLUTION_WORKFLOW_EVALUATOR`。
+- `python evolution.py runs`：查看最近 20 次全量进化的批次编号 `runId`、更新前后的版本和执行结果。记录默认保存在 `data/evolution_runs/`（与 `EVOLUTION_LOCK_PATH` 同目录）。
+- `python evolution.py rollback --target all --run <runId>`：将该批次改动的生效配置恢复到运行前。先核对三层当前配置；有后续变更或进程在记录结果前被强制终止时，如无法确认归属则拒绝覆盖。恢复逐层写入，并记录进度；因临时 I/O 错误中断后可重试同一条命令。不同层不共享一个原子提交，运行中可能短暂看到混合版本。此命令只撤销配置，不撤销已经执行的任务。
 - `python evolution.py rollback --target workflow --profile eco --to 1`：仅回滚指定档位；省略版本使用历史版本。Prompt、RDM 可用 `--to base` 停用覆盖层。
 - 三层沿用原数据目录，统一使用 `active_overlay.json`、`versions/` 和 `audit.jsonl`。Workflow 候选在隔离的临时仓库激活并跑 `test_workflow.py`；失败只回滚临时仓库，生产版不变；通过后一次原子替换发布档位清单。
 

@@ -9,6 +9,9 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import evolution
+import prompt_store
+import rdm_store
 import workflow_improve
 import workflow_store
 from evolution_base import atomic_json
@@ -68,6 +71,89 @@ class EvolutionTests(unittest.TestCase):
         status = json.loads(result.stdout)
         self.assertEqual(status['workflow']['eco']['version'], 7)
         self.assertEqual(set(status), {'workflow', 'rdm', 'prompt'})
+
+    def _batch(self, fail_workflow=False):
+        from contextlib import redirect_stdout
+        from io import StringIO
+
+        async def prompt(**_):
+            store = prompt_store.load_store()
+            store['versions']['1'] = {'version': 1, 'prompt': 'new prompt'}
+            store['activeVersion'] = 1
+            store['history'].append({'action': 'promote', 'version': 1})
+            prompt_store.save_store(store)
+            return {'promoted': True, 'version': 1}
+
+        async def workflow(**_):
+            if fail_workflow:
+                raise RuntimeError('simulated workflow failure')
+            workflow_store.promote_many(self.report['recommendations'])
+            return {'promoted': True}
+
+        def rdm(_):
+            saved = rdm_store.save_active({'version': 2, 'threshold': .85})
+            return {'promoted': True, 'version': saved['version']}
+
+        with (patch('self_improve.run_loop', prompt), patch('rdm_improve.run_ga', return_value={}),
+              patch('rdm_improve.promote_result', rdm), patch('workflow_improve.run_loop', workflow),
+              redirect_stdout(StringIO()) as out):
+            code = evolution.main(['loop', '--target', 'all', '--workflow-report', 'fixture.json'])
+        return code, json.loads(out.getvalue())
+
+    def test_batch_failure_and_one_command_restore(self):
+        code, batch = self._batch(fail_workflow=True)
+        self.assertEqual((code, batch['state']), (1, 'failed'))
+        self.assertEqual(batch['after']['rdm'], 2)
+        self.assertEqual(batch['after']['prompt'], 1)
+        run = batch['runId']
+        lock = self.root / '.lock'
+        listing = subprocess.run([sys.executable, 'evolution.py', 'runs'], cwd=Path(__file__).parent,
+                                 capture_output=True, encoding='utf-8', check=True)
+        self.assertEqual(json.loads(listing.stdout)[0]['runId'], run)
+        restored = subprocess.run([sys.executable, 'evolution.py', 'rollback', '--target', 'all', '--run', run],
+                                  cwd=Path(__file__).parent, capture_output=True, encoding='utf-8', check=True)
+        self.assertEqual(json.loads(restored.stdout)['state'], 'rolled_back')
+        self.assertIsNone(prompt_store.get_active())
+        self.assertIn('1', prompt_store.load_store()['versions'])
+        self.assertEqual(rdm_store.load_active()['threshold'], .72)
+        self.assertEqual(evolution._restore_batch(lock, run)['state'], 'rolled_back')
+
+    def test_restore_refuses_newer_changes_before_any_write(self):
+        _, batch = self._batch()
+        workflow_store.promote('eco', workflow_store.default_workflow('eco'))
+        newest = workflow_store.load_workflow('eco')
+        with self.assertRaisesRegex(ValueError, 'workflow 不再匹配'):
+            evolution._restore_batch(self.root / '.lock', batch['runId'])
+        self.assertEqual(workflow_store.load_workflow('eco'), newest)
+        self.assertEqual(prompt_store.get_active_version(), 1)
+        self.assertEqual(rdm_store.load_active()['threshold'], .85)
+
+    def test_uncheckpointed_change_refuses_unsafe_restore(self):
+        _, batch = self._batch(fail_workflow=True)
+        lock = self.root / '.lock'
+        path = evolution._batch_dir(lock) / f"{batch['runId']}.json"
+        record = json.loads(path.read_text(encoding='utf-8'))
+        record['state'] = 'running'
+        record['after']['rdm'] = record['before']['rdm']
+        atomic_json(path, record)
+        with self.assertRaisesRegex(ValueError, '未记录的中断'):
+            evolution._restore_batch(lock, batch['runId'])
+        self.assertEqual(prompt_store.get_active_version(), 1)
+        self.assertEqual(rdm_store.load_active()['threshold'], .85)
+
+    def test_restore_preserves_legacy_and_resumes_after_write_failure(self):
+        atomic_json(workflow_store.workflows_dir() / 'eco.json', {**workflow_store.default_workflow('eco'), 'version': 7})
+        _, batch = self._batch()
+        run = batch['runId']
+        lock = self.root / '.lock'
+        with patch.object(rdm_store.STORE, 'audit', side_effect=OSError('simulated interruption')):
+            with self.assertRaisesRegex(OSError, 'simulated interruption'):
+                evolution._restore_batch(lock, run)
+        self.assertEqual(rdm_store.load_active()['threshold'], .72)
+        self.assertEqual(evolution._restore_batch(lock, run)['state'], 'rolled_back')
+        self.assertFalse(workflow_store.active_path().exists())
+        self.assertEqual(workflow_store.load_workflow('eco')['version'], 7)
+        self.assertTrue((workflow_store.STORE.versions_dir() / 'eco' / 'v8.json').is_file())
 
 
 if __name__ == '__main__':

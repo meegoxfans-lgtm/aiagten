@@ -4,7 +4,8 @@ from __future__ import annotations
 import json
 import os
 import tempfile
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
@@ -56,6 +57,25 @@ def file_lock(path: Path):
                 fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
 
 
+_held_overlay_locks = ContextVar('held_overlay_locks', default=frozenset())
+
+
+@contextmanager
+def lock_overlays(stores):
+    """Hold store locks for a batch, including calls delegated via asyncio.to_thread."""
+    from contextlib import ExitStack
+
+    paths = {store.lock_path() for store in stores}
+    with ExitStack() as stack:
+        for path in sorted(paths):
+            stack.enter_context(file_lock(path))
+        token = _held_overlay_locks.set(_held_overlay_locks.get() | paths)
+        try:
+            yield
+        finally:
+            _held_overlay_locks.reset(token)
+
+
 class BaseOverlayStore:
     def __init__(self, directory: Callable[[], Path]):
         self.directory = directory
@@ -70,8 +90,12 @@ class BaseOverlayStore:
     def audit_path(self) -> Path:
         return self.directory() / 'audit.jsonl'
 
+    def lock_path(self) -> Path:
+        return (self.directory() / '.overlay.lock').resolve()
+
     def lock(self):
-        return file_lock(self.directory() / '.overlay.lock')
+        path = self.lock_path()
+        return nullcontext() if path in _held_overlay_locks.get() else file_lock(path)
 
     def read(self, path: Path, default: Callable, normalize: Callable = lambda v: v, *, strict: bool = False):
         key = file_key(path)

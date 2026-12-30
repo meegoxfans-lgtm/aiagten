@@ -51,6 +51,9 @@ jobs:
       - name: Phase 2 事件驱动 PA 框架测试
         run: python test_harness_phase2.py
 
+      - name: Harness 多数据源采集测试
+        run: python test_harness_sensor.py
+
       - name: Outbox 游标事件表与 SSE 续传测试
         run: python test_event_stream.py
 
