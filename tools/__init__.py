@@ -10,6 +10,7 @@ from .web_browse import register as register_web_browse
 from .local_text_read import register as register_local_text_read
 from .list_files import register as register_list_files
 from .drawcast import register as register_drawcast
+from .harness_control import register as register_harness_control
 
 from tool_registry import tool_registry
 from skill_registry import skill_registry, SkillMeta
@@ -28,20 +29,23 @@ def register_all_tools():
     register_local_text_read()
     register_list_files()
     register_drawcast()
+    register_harness_control()
 
     # 注册技能
     skill_registry.register(SkillMeta(
         id="utility-skill",
         name="实用工具",
-        description="提供计算器、日期时间、单位换算等实用工具能力",
+        description="提供计算器、日期时间、单位换算与 Personal Agent 提醒规则定制能力",
         system_prompt=(
             "你是一个实用工具助手，擅长使用各种工具解决用户问题。"
             "对于数学计算、日期查询、单位换算等问题，请使用相应工具获取准确结果。"
+            "当用户要求调整提醒规则、免打扰、静默、汇总策略或重点关注内容时，"
+            "调用 harness_rule 或 harness_focus 立即生效，不要只口头承诺。"
         ),
-        tool_names=["calculator", "datetime", "unit_convert", "get_location", "get_weather"],
+        tool_names=["calculator", "datetime", "unit_convert", "get_location", "get_weather", "harness_rule", "harness_focus"],
         output_policy="concise-utility",
         result_policy="tool-first",
-        routing_hints=["计算", "时间", "换算", "天气", "位置"],
+        routing_hints=["计算", "时间", "换算", "天气", "位置", "提醒", "规则", "关注"],
         tags=["utility", "calculator", "datetime", "weather"],
         fallback_policy="direct-answer",
         default=True,

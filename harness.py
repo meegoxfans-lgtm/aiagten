@@ -46,8 +46,12 @@ MAX_QUEUED_EVENTS = _env_int("HARNESS_MAX_QUEUED_EVENTS", 1000, 1)
 PROCESSING_TIMEOUT_SECONDS = _env_int("HARNESS_PROCESSING_TIMEOUT_SECONDS", 900, 60)
 WATCH_POLL_SECONDS = _env_float("HARNESS_WATCH_POLL_SECONDS", 2.0, 1.0)
 MAX_BATCH_EVENTS = 20
+DIGEST_MIN_ITEMS = _env_int("HARNESS_DIGEST_MIN_ITEMS", 5, 1)
+DIGEST_WINDOW_SECONDS = _env_float("HARNESS_DIGEST_WINDOW_SECONDS", 300.0, 1.0)
+VALID_ACTIONS = ("tell_now", "follow_up", "digest", "silent", "ignore")
 SSE_HEARTBEAT_SECONDS = _env_int("HARNESS_SSE_HEARTBEAT_SECONDS", 15, 5)
 _event_processing_lock: asyncio.Lock | None = None
+_urgent_wakeup: asyncio.Event | None = None
 _worker: asyncio.Task | None = None
 _signal_windows: dict[tuple[str, str], list[float]] = {}
 _stream_subscribers: set[asyncio.Queue[dict[str, Any]]] = set()
@@ -113,10 +117,15 @@ def _connect() -> sqlite3.Connection:
         conn.executescript("""
     CREATE TABLE IF NOT EXISTS harness_events (
       id TEXT PRIMARY KEY, source TEXT NOT NULL, session_id TEXT NOT NULL DEFAULT '', content TEXT NOT NULL,
-      priority INTEGER NOT NULL, fingerprint TEXT NOT NULL, status TEXT NOT NULL,
+      priority INTEGER NOT NULL, urgent INTEGER NOT NULL DEFAULT 0, fingerprint TEXT NOT NULL, status TEXT NOT NULL,
       created_at REAL NOT NULL, processing_at REAL, processed_at REAL, result TEXT, call_mode TEXT DEFAULT ''
     );
     CREATE INDEX IF NOT EXISTS idx_harness_events_queue ON harness_events(status, priority DESC, created_at ASC);
+    CREATE TABLE IF NOT EXISTS harness_digest_pool (
+      id TEXT PRIMARY KEY, event_id TEXT, source TEXT NOT NULL DEFAULT '', content TEXT NOT NULL,
+      priority INTEGER NOT NULL DEFAULT 2, created_at REAL NOT NULL, flushed_at REAL, digest_id TEXT
+    );
+    CREATE INDEX IF NOT EXISTS idx_digest_pending ON harness_digest_pool(flushed_at, created_at);
     CREATE TABLE IF NOT EXISTS harness_signals (
       event_id TEXT PRIMARY KEY, modality TEXT NOT NULL, event_type TEXT NOT NULL,
       payload_json TEXT NOT NULL DEFAULT '{}', occurred_at REAL, schema_version INTEGER NOT NULL DEFAULT 1,
@@ -209,6 +218,8 @@ def _connect() -> sqlite3.Connection:
         conn.execute("ALTER TABLE harness_events ADD COLUMN processing_at REAL")
     if "session_id" not in columns:
         conn.execute("ALTER TABLE harness_events ADD COLUMN session_id TEXT NOT NULL DEFAULT ''")
+    if "urgent" not in columns:
+        conn.execute("ALTER TABLE harness_events ADD COLUMN urgent INTEGER NOT NULL DEFAULT 0")
     output_columns = {row["name"] for row in conn.execute("PRAGMA table_info(harness_proactive_outputs)").fetchall()}
     if "delivered_at" not in output_columns:
         conn.execute("ALTER TABLE harness_proactive_outputs ADD COLUMN delivered_at REAL")
@@ -299,7 +310,7 @@ class ProactiveFeedbackInput(BaseModel):
 
 class RuleConfirm(BaseModel):
     instruction: str = Field(min_length=3, max_length=1000)
-    action: str = Field(pattern="^(tell_now|follow_up|silent)$")
+    action: str = Field(pattern="^(tell_now|follow_up|digest|silent|ignore)$")
     keywords: list[str] = Field(min_length=1, max_length=20)
     sources: list[str] = Field(default_factory=list, max_length=20)
 
@@ -345,10 +356,37 @@ def _daily_calls(conn: sqlite3.Connection) -> int:
     return int(row["n"])
 
 
+# 从自然语言规则里剥离动作/条件套话，避免把“别提醒我”的一部分当成触发关键词。
+_RULE_NOISE_PHRASES = tuple(sorted((
+    "不要打扰我", "别打扰我", "不要打扰", "别打扰", "保持安静",
+    "不要提醒我", "别提醒我", "不必提醒我", "不提醒我", "不要提醒", "别提醒", "不必提醒", "不提醒",
+    "忽略我", "忽略", "无视", "丢弃", "不用管", "别管", "直接删",
+    "立即提醒我", "马上提醒我", "立刻通知我", "立即通知我", "马上告诉我", "直接提醒我",
+    "立即提醒", "马上提醒", "立刻通知", "立即通知", "马上告诉", "直接提醒", "提醒我",
+    "稍后提醒我", "之后提醒我", "提醒我跟进", "稍后提醒", "之后提醒", "安排跟进", "加入待办",
+    "晚点汇总", "稍后汇总", "定时汇总", "攒着汇总", "一起告诉我", "一起说", "汇总", "攒着", "简报",
+    "请帮我", "帮我", "请", "以后", "今后", "从现在起", "如果", "当", "凡是", "遇到", "出现",
+    "提到", "包含", "涉及", "关键词是", "关键词为", "所有", "任何",
+    "的邮件", "的群聊", "邮件", "群聊", "日历", "消息", "通知",
+    "时", "就", "则", "里", "中", "先", "都",
+), key=len, reverse=True))
+
+
+def _clean_rule_keywords(text: str) -> list[str]:
+    value = text.strip(" \t，。；;、")
+    for phrase in _RULE_NOISE_PHRASES:
+        value = value.replace(phrase, " ")
+    return [part.strip(" \t，。；;、") for part in re.split(r"[,，、/|和与或\s]+", value) if len(part.strip(" \t，。；;、")) >= 2][:8]
+
+
 def _parse_rule_instruction(instruction: str) -> dict[str, Any]:
     text = instruction.strip()
     lowered = text.casefold()
-    if any(word in text for word in ("不要打扰", "别打扰", "静默", "不提醒", "忽略", "保持安静")):
+    if any(word in text for word in ("忽略", "无视", "丢弃", "不用管", "别管", "直接删")):
+        action = "ignore"
+    elif any(word in text for word in ("汇总", "攒着", "晚点汇总", "稍后汇总", "一起说", "定时汇总", "简报")):
+        action = "digest"
+    elif any(word in text for word in ("不要打扰", "别打扰", "静默", "不提醒", "别提醒", "不必提醒", "不用提醒", "别通知", "不要通知", "保持安静")):
         action = "silent"
     elif any(word in text for word in ("立即提醒", "马上提醒", "立刻通知", "立即通知", "马上告诉")):
         action = "tell_now"
@@ -363,25 +401,55 @@ def _parse_rule_instruction(instruction: str) -> dict[str, Any]:
     candidates.extend(quoted)
     for pattern in (r"(?:包含|提到|出现|涉及|关键词(?:是|为)?)[：:\s]*([^，。；;]+)", r"(?:来自|来源于|在)(?:于)?\s*([\w\-\u4e00-\u9fff]{2,40})(?:的)?(?:邮件|群聊|日历|消息|通知)?"):
         candidates.extend(re.findall(pattern, text))
-    stop = ("的邮件", "邮件", "群聊", "日历", "消息", "通知", "立即提醒我", "马上提醒我", "提醒我", "时", "就", "则", "所有", "任何")
-    keywords = []
+    keywords: list[str] = []
     for candidate in candidates:
-        value = candidate.strip(" \t，。；;、")
-        value = re.sub(r"^(?:我|以后|所有|任何|来自|来源于|在)+", "", value)
-        for suffix in stop:
-            value = value.replace(suffix, " ")
-        parts = re.split(r"[,，、/|和与或]", value)
-        for part in parts:
-            part = part.strip()
-            if len(part) >= 2 and part not in keywords:
-                keywords.append(part[:80])
+        for part in _clean_rule_keywords(candidate):
+            part = part[:80]
+            if part not in keywords:
+                keywords.append(part)
     # Natural-language instruction without an explicit condition marker gets an editable keyword guess.
     if not keywords:
-        cleaned = re.sub(r"(?:请|帮我|以后|如果|当|凡是|遇到|出现|提到|包含|就|则|请|不要打扰|别打扰|静默|不提醒|忽略|立即提醒|马上提醒|立刻通知|稍后提醒|安排跟进|之后提醒|提醒我跟进|加入待办)", " ", text)
-        keywords = [p.strip() for p in re.split(r"[,，、;；\s]+", cleaned) if len(p.strip()) >= 2][:8]
+        keywords = _clean_rule_keywords(text)
     known_sources = ("email", "邮件", "群聊", "微信", "企业微信", "日历", "calendar", "钉钉", "slack", "文件", "camera", "摄像头", "眼镜", "system")
     sources = [source for source in known_sources if source.casefold() in lowered]
     return {"instruction": text, "action": action, "keywords": keywords[:20], "sources": list(dict.fromkeys(sources)), "needsReview": True}
+
+
+def parse_rule_instruction(instruction: str) -> dict[str, Any]:
+    """对话式定制的规则解析入口：把自然语言转成可确认的规则草稿。"""
+    return _parse_rule_instruction(instruction)
+
+
+def create_rule_record(instruction: str, action: str, keywords: list[str], sources: list[str] | None = None) -> dict[str, Any]:
+    """写入一条已确认的动态规则（Chat 工具与 HTTP 接口共用，写入后立即生效）。"""
+    text = instruction.strip()
+    if action not in VALID_ACTIONS:
+        raise ValueError(f"不支持的动作：{action}")
+    keywords = list(dict.fromkeys(value.strip() for value in keywords if isinstance(value, str) and value.strip()))
+    sources = list(dict.fromkeys(value.strip() for value in (sources or []) if isinstance(value, str) and value.strip()))
+    if not keywords:
+        raise ValueError("触发关键词不能为空")
+    rule_id, now = str(uuid.uuid4()), time.time()
+    with _connect() as conn:
+        conn.execute(
+            "INSERT INTO harness_rules(id,instruction,action,keywords_json,sources_json,enabled,confirmed,created_at,updated_at) VALUES(?,?,?,?,?,1,1,?,?)",
+            (rule_id, text, action, json.dumps(keywords, ensure_ascii=False), json.dumps(sources, ensure_ascii=False), now, now),
+        )
+    return {"ok": True, "id": rule_id, "instruction": text, "action": action, "keywords": keywords, "sources": sources, "confirmed": True}
+
+
+def set_focus(topic: str, note: str = "") -> dict[str, Any]:
+    """设置重点关注内容：写入版本化用户指南（命中后直接提醒），立即生效。"""
+    text = " ".join(topic.split()).strip()
+    if not text:
+        raise ValueError("重点关注内容不能为空")
+    rule_text = f"{text} → remind directly"
+    with _connect() as conn:
+        _, specific, clues = _latest_guideline(conn)
+        specific = [rule for rule in specific if rule != rule_text and not rule.startswith(f"{text} → ")]
+        specific.insert(0, rule_text)
+        version = _save_guideline(conn, specific[:20], clues, note or f"用户通过 Chat 设置重点关注：{text}", time.time())
+    return {"ok": True, "topic": text, "action": "tell_now", "version": version, "rule": rule_text}
 
 
 def _match_learned_rule(rules: list[str], event: dict[str, Any]) -> dict[str, str] | None:
@@ -391,7 +459,19 @@ def _match_learned_rule(rules: list[str], event: dict[str, Any]) -> dict[str, st
         if "→" not in rule:
             continue
         condition, decision = (part.strip() for part in rule.rsplit("→", 1))
-        action = "tell_now" if any(x in decision.casefold() for x in ("remind directly", "tell now", "直接提醒", "立即提醒")) else "silent" if any(x in decision.casefold() for x in ("stay silent", "保持安静", "静默")) else "follow_up" if any(x in decision.casefold() for x in ("track for follow-up", "follow up", "跟进")) else ""
+        lowered_decision = decision.casefold()
+        if any(x in lowered_decision for x in ("ignore", "忽略", "丢弃")):
+            action = "ignore"
+        elif any(x in lowered_decision for x in ("digest", "汇总")):
+            action = "digest"
+        elif any(x in lowered_decision for x in ("remind directly", "tell now", "直接提醒", "立即提醒")):
+            action = "tell_now"
+        elif any(x in lowered_decision for x in ("stay silent", "保持安静", "静默")):
+            action = "silent"
+        elif any(x in lowered_decision for x in ("track for follow-up", "follow up", "跟进")):
+            action = "follow_up"
+        else:
+            action = ""
         if not action:
             continue
         terms = [part.strip(" ，,、") for part in re.split(r"[,，、]+", condition) if part.strip()]
@@ -410,6 +490,8 @@ def _matching_rule(conn: sqlite3.Connection, event: dict[str, Any]) -> dict[str,
     source = event["source"].casefold()
     matches = []
     for row in rows:
+        if row["action"] not in VALID_ACTIONS:
+            continue
         keywords = json.loads(row["keywords_json"] or "[]")
         sources = json.loads(row["sources_json"] or "[]")
         keyword_hits = [word for word in keywords if word.casefold() in content]
@@ -441,7 +523,11 @@ def _direct_feedback_rule(reply: str) -> tuple[str, str] | None:
     text = reply.strip()
     if not any(marker in text for marker in ("以后", "今后", "从现在起", "从此", "这类", "这种", "这一类")):
         return None
-    if any(marker in text for marker in ("不要提醒", "别提醒", "不必提醒", "别打扰", "保持安静", "静默")):
+    if any(marker in text for marker in ("忽略", "无视", "丢弃", "不用管", "别管")):
+        action = "ignore"
+    elif any(marker in text for marker in ("汇总", "攒着", "一起说", "一起告诉", "简报")):
+        action = "digest"
+    elif any(marker in text for marker in ("不要提醒", "别提醒", "不必提醒", "别打扰", "保持安静", "静默")):
         action = "stay silent"
     elif any(marker in text for marker in ("稍后", "跟进", "待办", "之后提醒")):
         action = "track for follow-up"
@@ -450,7 +536,7 @@ def _direct_feedback_rule(reply: str) -> tuple[str, str] | None:
     else:
         return None
     kind = text
-    for phrase in ("从现在起", "以后", "今后", "这类", "这种", "这一类", "都", "直接", "立即", "马上", "请", "记得", "提醒我", "告诉我", "通知我", "不要", "别", "不必", "保持安静", "静默", "稍后", "跟进", "待办", "之后"):
+    for phrase in ("从现在起", "以后", "今后", "这类", "这种", "这一类", "都", "直接", "立即", "马上", "请", "记得", "提醒我", "告诉我", "通知我", "不要", "别", "不必", "保持安静", "静默", "稍后", "跟进", "待办", "之后", "忽略", "无视", "丢弃", "不用管", "别管", "汇总", "攒着", "一起说", "一起告诉", "简报"):
         kind = kind.replace(phrase, " ")
     kind = re.sub(r"[，。！？；：,.!?;]+", " ", kind)
     kind = " ".join(kind.split()).strip()
@@ -522,20 +608,23 @@ def _decide_event(conn: sqlite3.Connection, event: dict[str, Any]) -> dict[str, 
     guideline_version, guideline_rules, _ = _latest_guideline(conn)
     learned = _match_learned_rule(guideline_rules, event)
     rule = _matching_rule(conn, event)
-    if event["priority"] >= 3 or any(word in content for word in urgent_words):
+    if rule:
+        # 用户确认的动态规则（含 Chat 对话式定制）优先于默认启发式，立即生效。
+        action = rule["action"]
+        reason = f"命中用户确认的动态规则“{rule['instruction']}”，关键词：{'、'.join(rule['keywords'])}。"
+    elif event["priority"] >= 3 or any(word in content for word in urgent_words):
         action, reason = "tell_now", "事件标记为紧急，或包含需要立即处理的表达。"
     elif learned:
         action = learned["action"]
         reason = f"命中版本 {guideline_version} 的用户提醒指南：{learned['rule']}。"
-    elif rule:
-        action = rule["action"]
-        reason = f"命中用户确认的动态规则“{rule['instruction']}”，关键词：{'、'.join(rule['keywords'])}。"
     elif any(word in content for word in silent_words) and not any(word in content for word in follow_words):
         action, reason = "silent", "内容像确认、感谢或已完成反馈，没有发现新的行动。"
     elif any(word in content for word in follow_words):
         action, reason = "follow_up", "检测到截止时间、等待回复或后续动作；先安排跟进，避免立刻打扰。"
+    elif event["priority"] >= 2:
+        action, reason = "digest", "非紧急且没有明确后续动作，先放入汇总池，稍后统一简报。"
     else:
-        action, reason = "silent", "当前没有检测到紧急性或明确后续动作。"
+        action, reason = "silent", "低优先级噪音，静默记录即可。"
     if memory_ids:
         reason += f" 已匹配 {len(memory_ids)} 条已确认记忆：" + "、".join(row["title"] for row in memories[:3]) + "。"
     return {"action": action, "reason": reason, "memory_ids": memory_ids, "rule_id": rule["id"] if rule else None}
@@ -594,9 +683,11 @@ def status() -> dict[str, Any]:
         tasks = [_harness_task_view(task) for task in task_queue.list_tasks(kind_prefix="harness:", limit=50)]
         task_updates = task_queue.recent_events(limit=100, kind_prefix="harness:")
         watch_paths = conn.execute("SELECT * FROM harness_watch_paths ORDER BY created_at DESC").fetchall()
+        digest_pending = conn.execute("SELECT COUNT(*) FROM harness_digest_pool WHERE flushed_at IS NULL").fetchone()[0]
         guideline_version, guideline_rules, guideline_clues = _latest_guideline(conn)
         return {"queued": queued, "dailyCalls": _daily_calls(conn), "dailyBudget": DAILY_CALL_BUDGET,
                 "windowSeconds": BATCH_WINDOW_SECONDS, "queueLimit": MAX_QUEUED_EVENTS, "modelConfigured": bool(os.getenv("DEEPSEEK_API_KEY")),
+                "digest": {"pending": digest_pending, "minItems": DIGEST_MIN_ITEMS, "windowSeconds": DIGEST_WINDOW_SECONDS},
                 "eventStream": {"path": "/api/events/stream", "durable": True, "retainedEvents": 2000},
                 "stream": {"enabled": True, "heartbeatSeconds": SSE_HEARTBEAT_SECONDS},
                 "events": _dicts(recent), "runs": _dicts(runs), "items": _dicts(open_items),
@@ -669,24 +760,26 @@ async def add_event(payload: EventInput) -> dict[str, Any]:
     source = payload.source.strip()
     session_id = payload.session_id.strip()
     fp = _fingerprint(source, payload.content)
+    urgent = _is_urgent_signal(payload.content.strip(), payload.priority)
     with _connect() as conn:
         conn.execute("BEGIN IMMEDIATE")
-        duplicate = conn.execute("SELECT id FROM harness_events WHERE fingerprint=? AND created_at>? AND status IN ('queued','processing','processed') ORDER BY created_at DESC LIMIT 1", (fp, now - 86400)).fetchone()
+        duplicate = conn.execute("SELECT id FROM harness_events WHERE fingerprint=? AND created_at>? AND status IN ('queued','processing','processed','ignored') ORDER BY created_at DESC LIMIT 1", (fp, now - 86400)).fetchone()
         if duplicate:
             return {"accepted": False, "duplicate": True, "duplicateOf": duplicate["id"], "queued": conn.execute("SELECT COUNT(*) FROM harness_events WHERE status='queued'").fetchone()[0]}
         queued = conn.execute("SELECT COUNT(*) AS n FROM harness_events WHERE status='queued'").fetchone()["n"]
         if queued >= MAX_QUEUED_EVENTS:
             raise HTTPException(429, {"code": "event_queue_full", "message": "事件队列已满，请稍后重试", "queued": queued, "limit": MAX_QUEUED_EVENTS})
         try:
-            conn.execute("INSERT INTO harness_events(id,source,session_id,content,priority,fingerprint,status,created_at) VALUES(?,?,?,?,?,?,'queued',?)", (event_id,source,session_id,payload.content.strip(),payload.priority,fp,now))
+            conn.execute("INSERT INTO harness_events(id,source,session_id,content,priority,urgent,fingerprint,status,created_at) VALUES(?,?,?,?,?,?,?,?,?)",
+                         (event_id, source, session_id, payload.content.strip(), payload.priority, 1 if urgent else 0, fp, 'queued', now))
         except sqlite3.IntegrityError:
             return {"accepted": False, "duplicate": True, "duplicateOf": event_id}
         count = conn.execute("SELECT COUNT(*) FROM harness_events WHERE status='queued'").fetchone()[0]
     try:
-        await asyncio.to_thread(task_queue.publish_system_event, "event_received", "harness", event_id, {"event_id": event_id, "source": source, "session_id": session_id, "priority": payload.priority, "content": payload.content.strip()[:1200]})
+        await asyncio.to_thread(task_queue.publish_system_event, "event_received", "harness", event_id, {"event_id": event_id, "source": source, "session_id": session_id, "priority": payload.priority, "urgent": urgent, "content": payload.content.strip()[:1200]})
     except Exception:
         pass
-    return {"accepted": True, "eventId": event_id, "queued": count, "readyAfterSeconds": BATCH_WINDOW_SECONDS}
+    return {"accepted": True, "eventId": event_id, "queued": count, "urgent": urgent, "readyAfterSeconds": 0 if urgent else BATCH_WINDOW_SECONDS}
 
 
 @router.post("/signals")
@@ -700,10 +793,10 @@ async def add_signal(payload: SignalInput) -> dict[str, Any]:
     event_id = payload.event_id or str(uuid.uuid4())
     now = time.time()
     content = f"[{modality}/{payload.event_type}] {payload.content.strip()}"
-    urgent = _is_urgent_signal(content, payload.priority)
     event = await add_event(EventInput(source=source, session_id=payload.session_id, content=content, priority=payload.priority, event_id=event_id))
     if not event.get("accepted"):
         return {**event, "signalStored": False}
+    urgent = bool(event.get("urgent"))
     try:
         with _connect() as conn:
             conn.execute("INSERT INTO harness_signals(event_id,modality,event_type,payload_json,occurred_at,schema_version) VALUES(?,?,?,?,?,1)",
@@ -784,15 +877,12 @@ def parse_rule(payload: RuleInput) -> dict[str, Any]:
 
 @router.post("/rules")
 def create_rule(payload: RuleConfirm) -> dict[str, Any]:
-    if not any(value.strip() for value in payload.keywords):
-        raise HTTPException(422, "触发关键词不能为空")
-    rule_id, now = str(uuid.uuid4()), time.time()
-    keywords = list(dict.fromkeys(value.strip() for value in payload.keywords if value.strip()))
-    sources = list(dict.fromkeys(value.strip() for value in payload.sources if value.strip()))
-    with _connect() as conn:
-        conn.execute("INSERT INTO harness_rules(id,instruction,action,keywords_json,sources_json,enabled,confirmed,created_at,updated_at) VALUES(?,?,?,?,?,1,1,?,?)",
-                     (rule_id, payload.instruction.strip(), payload.action, json.dumps(keywords, ensure_ascii=False), json.dumps(sources, ensure_ascii=False), now, now))
-    return {"ok": True, "id": rule_id, "instruction": payload.instruction.strip(), "action": payload.action, "keywords": keywords, "sources": sources, "confirmed": True}
+    if payload.action not in VALID_ACTIONS:
+        raise HTTPException(422, f"不支持的动作：{payload.action}")
+    try:
+        return create_rule_record(payload.instruction, payload.action, payload.keywords, payload.sources)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc))
 
 
 @router.patch("/rules/{rule_id}")
@@ -1208,10 +1298,19 @@ async def _process_events_unlocked(force: bool = False, event_ids: list[str] | N
             placeholders = ",".join("?" for _ in event_ids)
             candidates = conn.execute(f"SELECT * FROM harness_events WHERE status='queued' AND id IN ({placeholders}) ORDER BY priority DESC, created_at ASC LIMIT ?", (*event_ids, MAX_BATCH_EVENTS)).fetchall()
         else:
-            candidates = conn.execute("SELECT * FROM harness_events WHERE status='queued' AND (? OR created_at<=?) ORDER BY priority DESC, created_at ASC LIMIT ?", (1 if force else 0, now - BATCH_WINDOW_SECONDS, MAX_BATCH_EVENTS)).fetchall()
+            # 紧急事件（urgent=1）不受等待窗口约束，下一轮立即抢占处理。
+            candidates = conn.execute(
+                "SELECT * FROM harness_events WHERE status='queued' AND (urgent=1 OR ? OR created_at<=?) ORDER BY urgent DESC, priority DESC, created_at ASC LIMIT ?",
+                (1 if force else 0, now - BATCH_WINDOW_SECONDS, MAX_BATCH_EVENTS),
+            ).fetchall()
         if not event_ids and candidates:
-            first_source, first_session = candidates[0]["source"], candidates[0]["session_id"]
-            candidates = [row for row in candidates if row["source"] == first_source and row["session_id"] == first_session]
+            urgent_rows = [row for row in candidates if row["urgent"]]
+            if urgent_rows:
+                # 急事插队：优先处理所有紧急事件，不被同来源合批过滤掉。
+                candidates = urgent_rows
+            else:
+                first_source, first_session = candidates[0]["source"], candidates[0]["session_id"]
+                candidates = [row for row in candidates if row["source"] == first_source and row["session_id"] == first_session]
         if not candidates:
             return {"processed": False, "reason": "no_ready_events"}
         rows = _dicts(candidates)
@@ -1238,19 +1337,31 @@ async def _process_events_unlocked(force: bool = False, event_ids: list[str] | N
         for event in rows:
             decision = _decide_event(conn, event)
             decisions.append({"eventId": event["id"], **decision})
-            if decision["action"] == "tell_now":
-                conn.execute("INSERT OR IGNORE INTO harness_proactive_outputs(id,event_id,action,content,created_at,delivered_at) VALUES(?,?,?,?,?,?)", (str(uuid.uuid4()),event["id"],decision["action"],event["content"],finished,finished))
+            action = decision["action"]
+            if action == "ignore":
+                # 忽略：直接丢弃，不写决策、候选项、跟进事项或提醒输出。
+                conn.execute("UPDATE harness_events SET status='ignored',result='' WHERE id=?", (event["id"],))
+                continue
+            if action == "digest":
+                # 晚点汇总：进入汇总池，按数量或时间阈值统一简报，与 follow_up 分开。
+                conn.execute("INSERT INTO harness_digest_pool(id,event_id,source,content,priority,created_at) VALUES(?,?,?,?,?,?)",
+                             (str(uuid.uuid4()), event["id"], event["source"], event["content"], event["priority"], finished))
+                conn.execute("INSERT INTO harness_decisions(id,run_id,event_id,action,reason,memory_ids,created_at) VALUES(?,?,?,?,?,?,?)",
+                             (str(uuid.uuid4()), run_id, event["id"], action, decision["reason"], json.dumps(decision["memory_ids"], ensure_ascii=False), finished))
+                continue
+            if action == "tell_now":
+                conn.execute("INSERT OR IGNORE INTO harness_proactive_outputs(id,event_id,action,content,created_at,delivered_at) VALUES(?,?,?,?,?,?)", (str(uuid.uuid4()),event["id"],action,event["content"],finished,finished))
             candidate_count = _extract_candidates(conn, event, decision, finished)
             conn.execute("INSERT INTO harness_decisions(id,run_id,event_id,action,reason,memory_ids,created_at) VALUES(?,?,?,?,?,?,?)",
-                         (str(uuid.uuid4()), run_id, event["id"], decision["action"], decision["reason"], json.dumps(decision["memory_ids"], ensure_ascii=False), finished))
+                         (str(uuid.uuid4()), run_id, event["id"], action, decision["reason"], json.dumps(decision["memory_ids"], ensure_ascii=False), finished))
             if candidate_count:
                 candidate_notifications.append({"event_id": event["id"], "count": candidate_count})
-            if decision["action"] == "tell_now":
+            if action == "tell_now":
                 item_id = str(uuid.uuid4())
                 conn.execute("INSERT INTO followup_items(id,title,details,due_at,priority,status,memory_id,source_event_id,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
                              (item_id, "立即关注：" + event["content"][:120], decision["reason"], finished, event["priority"], "open", decision["memory_ids"][0] if decision["memory_ids"] else None, event["id"], finished, finished))
                 _send_due_reminders(conn, finished)
-            elif decision["action"] == "follow_up":
+            elif action == "follow_up":
                 item_id = str(uuid.uuid4())
                 conn.execute("INSERT INTO followup_items(id,title,details,due_at,priority,status,memory_id,source_event_id,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
                              (item_id, "跟进：" + event["content"][:120], decision["reason"], finished + 86400, event["priority"], "open", decision["memory_ids"][0] if decision["memory_ids"] else None, event["id"], finished, finished))
@@ -1261,20 +1372,60 @@ async def _process_events_unlocked(force: bool = False, event_ids: list[str] | N
     for decision in decisions:
         if decision["action"] == "tell_now":
             await _publish_stream("tell_now", {"event_id": decision["eventId"], "decision": decision})
+    if any(decision["action"] == "digest" for decision in decisions):
+        outcome["digest"] = await flush_digest()
     return outcome
 
 
+async def flush_digest(now: float | None = None, force: bool = False) -> dict[str, Any]:
+    """把汇总池中的非紧急事件按数量或时间阈值打包成一条简报推送。"""
+    current = now or time.time()
+    with _connect() as conn:
+        rows = conn.execute("SELECT * FROM harness_digest_pool WHERE flushed_at IS NULL ORDER BY created_at ASC LIMIT 100").fetchall()
+        if not rows:
+            return {"flushed": False, "pending": 0}
+        oldest = float(rows[0]["created_at"])
+        if not force and len(rows) < DIGEST_MIN_ITEMS and current - oldest < DIGEST_WINDOW_SECONDS:
+            return {"flushed": False, "pending": len(rows), "nextFlushInSeconds": round(DIGEST_WINDOW_SECONDS - (current - oldest), 1)}
+        distinct: list[str] = []
+        seen: set[str] = set()
+        for row in rows:
+            text = row["content"].strip()
+            key = " ".join(text.casefold().split())
+            if key in seen:
+                continue
+            seen.add(key)
+            distinct.append(f"[{row['source']}] {text[:200]}")
+        digest_id = str(uuid.uuid4())
+        content = f"稍后汇总 · 共 {len(rows)} 条（去重后 {len(distinct)} 条）：\n" + "\n".join(f"- {item}" for item in distinct[:20])
+        conn.execute("INSERT INTO harness_proactive_outputs(id,event_id,action,content,created_at,delivered_at) VALUES(?,?,?,?,?,?)",
+                     (digest_id, None, "digest", content, current, current))
+        ids = [row["id"] for row in rows]
+        placeholders = ",".join("?" for _ in ids)
+        conn.execute(f"UPDATE harness_digest_pool SET flushed_at=?,digest_id=? WHERE id IN ({placeholders})", (current, digest_id, *ids))
+    await _publish_stream("digest_ready", {"digest_id": digest_id, "count": len(rows), "content": content})
+    return {"flushed": True, "digestId": digest_id, "count": len(rows), "content": content}
+
+
 async def process_events(force: bool = False, event_ids: list[str] | None = None) -> dict[str, Any]:
-    global _event_processing_lock
+    global _event_processing_lock, _urgent_wakeup
     if _event_processing_lock is None:
         _event_processing_lock = asyncio.Lock()
+    if _urgent_wakeup is None:
+        _urgent_wakeup = asyncio.Event()
     if _event_processing_lock.locked():
-        return {"processed": False, "reason": "processing_in_progress"}
+        # 锁忙时不丢弃紧急事件：立即唤醒 worker，下一轮无窗口延迟抢占处理。
+        if event_ids:
+            _urgent_wakeup.set()
+        return {"processed": False, "reason": "processing_in_progress", "queuedUrgent": bool(event_ids)}
     async with _event_processing_lock:
         return await _process_events_unlocked(force, event_ids)
 
 
 async def _worker_loop() -> None:
+    global _urgent_wakeup
+    if _urgent_wakeup is None:
+        _urgent_wakeup = asyncio.Event()
     last_watch_poll = 0.0
     while True:
         try:
@@ -1287,15 +1438,20 @@ async def _worker_loop() -> None:
                 reminders = _send_due_reminders(conn)
                 pending_feedback = conn.execute("SELECT COUNT(*) FROM harness_proactive_outputs WHERE reviewed_at IS NOT NULL").fetchone()[0]
                 latest_learning = conn.execute("SELECT created_at FROM harness_learning_runs ORDER BY created_at DESC LIMIT 1").fetchone()
-            if processed.get("processed") or reminders:
-                await _publish_stream("worker_progress", {"processed": processed, "reminders": reminders})
+            digest = await flush_digest()
+            if processed.get("processed") or reminders or digest.get("flushed"):
+                await _publish_stream("worker_progress", {"processed": processed, "reminders": reminders, "digest": digest})
             if pending_feedback and (not latest_learning or time.time() - latest_learning["created_at"] >= 86400):
                 await run_daily_rule_learning()
         except asyncio.CancelledError:
             raise
         except Exception:
             pass
-        await asyncio.sleep(1)
+        try:
+            await asyncio.wait_for(_urgent_wakeup.wait(), timeout=1.0)
+            _urgent_wakeup.clear()
+        except asyncio.TimeoutError:
+            pass
 
 
 @router.post("/notifications/{notification_id}/read")
@@ -1315,6 +1471,12 @@ async def learning_run() -> dict[str, Any]:
 @router.post("/process")
 async def process_now(payload: ProcessInput) -> dict[str, Any]:
     return await process_events(force=payload.force)
+
+
+@router.post("/digest/flush")
+async def flush_digest_now(force: bool = True) -> dict[str, Any]:
+    """手动触发汇总池简报（自动触发由数量/时间阈值控制）。"""
+    return await flush_digest(force=force)
 
 
 async def start_worker() -> None:

@@ -48,6 +48,9 @@ jobs:
       - name: 后台长任务队列与独立 Worker 测试
         run: python test_task_queue.py
 
+      - name: Phase 2 事件驱动 PA 框架测试
+        run: python test_harness_phase2.py
+
       - name: Agent 单元测试
         run: python test_agent.py --unit
 

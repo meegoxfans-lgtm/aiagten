@@ -189,7 +189,19 @@ def events_after(seq: int = 0, limit: int = 200) -> list[dict[str, Any]]:
     return result
 
 
-def _insert_event(conn: sqlite3.Connection, task_id: str, progress: int, message: str, level: str, now: float) -> None:
+def _insert_event(
+    conn: sqlite3.Connection,
+    task_id: str,
+    progress: int,
+    message: str,
+    level: str,
+    now: float,
+    *,
+    status: str | None = None,
+    current_step: str | None = None,
+    result: Any = None,
+    error: str | None = None,
+) -> None:
     conn.execute(
         "INSERT INTO background_task_events(id,task_id,progress,message,level,created_at) VALUES(?,?,?,?,?,?)",
         (str(uuid.uuid4()), task_id, int(progress), message, level, now),
@@ -197,7 +209,7 @@ def _insert_event(conn: sqlite3.Connection, task_id: str, progress: int, message
     task = conn.execute("SELECT kind,status,title,current_step,result_json,error FROM background_tasks WHERE id=?", (task_id,)).fetchone()
     payload = {"task_id": task_id, "progress": int(progress), "message": message[:4000], "level": level}
     if task:
-        payload.update({"kind": task["kind"], "status": task["status"], "title": task["title"], "current_step": task["current_step"], "result": _parse_result(task["result_json"]), "error": task["error"]})
+        payload.update({"kind": task["kind"], "status": status or task["status"], "title": task["title"], "current_step": current_step if current_step is not None else task["current_step"], "result": result if result is not None else _parse_result(task["result_json"]), "error": error if error is not None else task["error"]})
     _publish_system_event(conn, "task_progress", "worker", task_id, payload, now)
     if task and task["kind"].startswith("drawcast:") and int(progress) >= 100:
         _publish_system_event(conn, "drawcast_render_completed", "worker", task_id, payload, now)
@@ -374,7 +386,8 @@ def set_progress(task_id: str, progress: int, message: str, worker_id: str | Non
             )
         if cur.rowcount == 0:
             return False
-        _insert_event(conn, task_id, percent, message, "info", now)
+        current = conn.execute("SELECT status FROM background_tasks WHERE id=?", (task_id,)).fetchone()
+        _insert_event(conn, task_id, percent, message, "info", now, current_step=message, status=current["status"] if current else None)
     return True
 
 
@@ -428,7 +441,7 @@ def complete(task_id: str, worker_id: str, result: dict[str, Any] | str, message
         )
         if cur.rowcount == 0:
             return False
-        _insert_event(conn, task_id, 100, "结果已生成", "info", now)
+        _insert_event(conn, task_id, 100, "结果已生成", "info", now, status=STATUS_COMPLETED, current_step=message, result=result, error="")
     return True
 
 
@@ -445,7 +458,7 @@ def mark_cancelled(task_id: str, worker_id: str, message: str = "已停止") -> 
             "UPDATE background_tasks SET status=?,finished_at=?,current_step=?,updated_at=? WHERE id=?",
             (STATUS_CANCELLED, now, message, now, task_id),
         )
-        _insert_event(conn, task_id, row["progress"], message, "warn", now)
+        _insert_event(conn, task_id, row["progress"], message, "warn", now, status=STATUS_CANCELLED, current_step=message)
     return True
 
 
@@ -465,20 +478,20 @@ def fail(task_id: str, worker_id: str, error: str, *, retryable: bool = True) ->
                 "UPDATE background_tasks SET status=?,error=?,finished_at=?,current_step=?,updated_at=? WHERE id=?",
                 (STATUS_CANCELLED, error, now, "已停止", now, task_id),
             )
-            _insert_event(conn, task_id, row["progress"], f"任务已取消：{error}", "warn", now)
+            _insert_event(conn, task_id, row["progress"], f"任务已取消：{error}", "warn", now, status=STATUS_CANCELLED, current_step="已停止", error=error)
             return {"ok": True, "status": STATUS_CANCELLED}
         if retryable and row["attempts"] < row["max_attempts"]:
             conn.execute(
                 "UPDATE background_tasks SET status=?,worker_id='',heartbeat_at=NULL,error=?,current_step=?,updated_at=? WHERE id=?",
                 (STATUS_PENDING, error, f"第 {row['attempts']} 次执行失败，等待重试（可从检查点续跑）", now, task_id),
             )
-            _insert_event(conn, task_id, row["progress"], f"执行失败，将重试：{error}", "warn", now)
+            _insert_event(conn, task_id, row["progress"], f"执行失败，将重试：{error}", "warn", now, status=STATUS_PENDING, current_step=f"第 {row['attempts']} 次执行失败，等待重试（可从检查点续跑）", error=error)
             return {"ok": True, "status": STATUS_PENDING}
         conn.execute(
             "UPDATE background_tasks SET status=?,error=?,finished_at=?,current_step=?,updated_at=? WHERE id=?",
             (STATUS_FAILED, error, now, "执行失败", now, task_id),
         )
-        _insert_event(conn, task_id, row["progress"], f"执行失败：{error}", "error", now)
+        _insert_event(conn, task_id, row["progress"], f"执行失败：{error}", "error", now, status=STATUS_FAILED, current_step="执行失败", error=error)
         return {"ok": True, "status": STATUS_FAILED}
 
 
@@ -498,7 +511,7 @@ def cancel(task_id: str) -> str | None:
                 "UPDATE background_tasks SET status=?,finished_at=?,current_step=?,updated_at=? WHERE id=? AND status=?",
                 (STATUS_CANCELLED, now, "已停止", now, task_id, STATUS_PENDING),
             )
-            _insert_event(conn, task_id, row["progress"], "任务在排队阶段被取消", "warn", now)
+            _insert_event(conn, task_id, row["progress"], "任务在排队阶段被取消", "warn", now, status=STATUS_CANCELLED, current_step="已停止")
             return STATUS_CANCELLED
         if status == STATUS_CANCELLING:
             return STATUS_CANCELLING
@@ -506,7 +519,7 @@ def cancel(task_id: str) -> str | None:
             "UPDATE background_tasks SET status=?,current_step=?,updated_at=? WHERE id=? AND status=?",
             (STATUS_CANCELLING, "等待停止", now, task_id, STATUS_RUNNING),
         )
-        _insert_event(conn, task_id, row["progress"], "已收到停止请求，等待 Worker 在检查点终止", "warn", now)
+        _insert_event(conn, task_id, row["progress"], "已收到停止请求，等待 Worker 在检查点终止", "warn", now, status=STATUS_CANCELLING, current_step="等待停止")
         return STATUS_CANCELLING
 
 
@@ -523,7 +536,7 @@ def cancel_if_pending(task_id: str) -> bool:
         )
         if cur.rowcount == 0:
             return False
-        _insert_event(conn, task_id, row["progress"], "任务在排队阶段被取消", "warn", now)
+        _insert_event(conn, task_id, row["progress"], "任务在排队阶段被取消", "warn", now, status=STATUS_CANCELLED, current_step="已停止")
     return True
 
 
@@ -550,7 +563,7 @@ def recover_stale(timeout_seconds: float | None = None) -> list[dict[str, Any]]:
                     "UPDATE background_tasks SET status=?,finished_at=?,current_step=?,updated_at=? WHERE id=?",
                     (STATUS_CANCELLED, now, "已停止", now, task_id),
                 )
-                _insert_event(conn, task_id, row["progress"], "Worker 失联，任务按取消处理", "warn", now)
+                _insert_event(conn, task_id, row["progress"], "Worker 失联，任务按取消处理", "warn", now, status=STATUS_CANCELLED, current_step="已停止")
                 recovered.append({"id": task_id, "action": "cancelled", "attempts": row["attempts"]})
                 continue
             if row["attempts"] < row["max_attempts"]:
@@ -558,7 +571,7 @@ def recover_stale(timeout_seconds: float | None = None) -> list[dict[str, Any]]:
                     "UPDATE background_tasks SET status=?,worker_id='',heartbeat_at=NULL,current_step=?,updated_at=? WHERE id=?",
                     (STATUS_PENDING, "Worker 心跳超时，重新调度", now, task_id),
                 )
-                _insert_event(conn, task_id, row["progress"], f"心跳超过 {int(timeout)} 秒未更新，任务重置为 PENDING 重新调度", "warn", now)
+                _insert_event(conn, task_id, row["progress"], f"心跳超过 {int(timeout)} 秒未更新，任务重置为 PENDING 重新调度", "warn", now, status=STATUS_PENDING, current_step="Worker 心跳超时，重新调度")
                 recovered.append({"id": task_id, "action": "requeued", "attempts": row["attempts"]})
                 continue
             error = f"Worker 心跳超时且已达最大重试次数（{row['attempts']}/{row['max_attempts']}）"
@@ -566,7 +579,7 @@ def recover_stale(timeout_seconds: float | None = None) -> list[dict[str, Any]]:
                 "UPDATE background_tasks SET status=?,error=?,finished_at=?,current_step=?,updated_at=? WHERE id=?",
                 (STATUS_FAILED, error, now, "执行失败", now, task_id),
             )
-            _insert_event(conn, task_id, row["progress"], error, "error", now)
+            _insert_event(conn, task_id, row["progress"], error, "error", now, status=STATUS_FAILED, current_step="执行失败", error=error)
             recovered.append({"id": task_id, "action": "failed", "attempts": row["attempts"]})
     return recovered
 

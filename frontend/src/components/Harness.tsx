@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 
 type EventRow = { id: string; source: string; content: string; priority: number; status: string; created_at: number; processed_at?: number; result?: string; call_mode?: string }
 type RunRow = { id: string; event_count: number; priority: number; status: string; result: string; model_calls: number; input_chars: number; created_at: number }
@@ -32,7 +32,7 @@ const TABS: { key: TabKey; label: string }[] = [
 ]
 
 const KINDS: Record<string, string> = { person: '人物', project: '项目', topic: '话题', meeting: '会议' }
-const ACTIONS: Record<string, string> = { tell_now: '立即提醒', follow_up: '稍后跟进', silent: '保持安静' }
+const ACTIONS: Record<string, string> = { tell_now: '立即提醒', follow_up: '稍后跟进', digest: '晚点汇总', silent: '静默记录', ignore: '忽略' }
 const PRIORITIES: Record<number, string> = { 3: '紧急', 2: '普通', 1: '低' }
 const TASK_STATUS: Record<string, string> = { queued: '排队中', running: '运行中', completed: '已完成', failed: '失败', cancelled: '已停止', cancelling: '等待停止' }
 
@@ -64,6 +64,7 @@ async function api<T>(path: string, method = 'GET', body?: unknown): Promise<T> 
 
 export default function Harness() {
     const [snapshot, setSnapshot] = useState<Snapshot | null>(null)
+    const snapshotRef = useRef<Snapshot | null>(null)
     const [tab, setTab] = useState<TabKey>('home')
     const [message, setMessage] = useState('')
 
@@ -112,7 +113,9 @@ export default function Harness() {
 
     const refresh = useCallback(async () => {
         try {
-            setSnapshot(await api<Snapshot>('/status'))
+            const next = await api<Snapshot>('/status')
+            snapshotRef.current = next
+            setSnapshot(next)
         } catch { /* 下一轮刷新重试 */ }
     }, [])
 
@@ -120,16 +123,8 @@ export default function Harness() {
     useEffect(() => {
         void refresh()
         let reconnectTimer = 0
-        let refreshTimer = 0
         let closed = false
         let source: EventSource | null = null
-        const refreshSoon = () => {
-            if (refreshTimer) return
-            refreshTimer = window.setTimeout(() => {
-                refreshTimer = 0
-                void refresh()
-            }, 120)
-        }
         const connect = () => {
             if (closed) return
             source = new EventSource(`/api/events/stream?after=${lastEventSeq.current}`)
@@ -138,8 +133,22 @@ export default function Harness() {
                 try {
                     const update = JSON.parse(event.data) as { kind?: string; task_id?: string; progress?: number; message?: string; status?: string; title?: string; current_step?: string; result?: string; error?: string }
                     if (update.kind === 'task_progress' && update.task_id) {
-                        setSnapshot(current => current ? { ...current, tasks: current.tasks.map(task => task.id === update.task_id ? { ...task, progress: update.progress ?? task.progress, status: update.status ? update.status.toLowerCase() : task.status, title: update.title ?? task.title, current_step: update.current_step ?? update.message ?? task.current_step, result: update.result ?? task.result, error: update.error ?? task.error } : task) } : current)
-                        refreshSoon()
+                        const status = update.status?.toLowerCase()
+                        const current = snapshotRef.current
+                        const exists = current?.tasks.some(task => task.id === update.task_id) ?? false
+                        if (current && exists) {
+                            const next = { ...current, tasks: current.tasks.map(task => task.id === update.task_id ? { ...task, progress: update.progress ?? task.progress, status: status ?? task.status, title: update.title ?? task.title, current_step: update.current_step ?? update.message ?? task.current_step, result: update.result ?? task.result, error: update.error ?? task.error } : task) }
+                            snapshotRef.current = next
+                            setSnapshot(next)
+                        } else {
+                            void api<TaskRow>(`/tasks/${update.task_id}`).then(task => {
+                                const latest = snapshotRef.current
+                                if (!latest || latest.tasks.some(item => item.id === task.id)) return
+                                const next = { ...latest, tasks: [task, ...latest.tasks].slice(0, 50) }
+                                snapshotRef.current = next
+                                setSnapshot(next)
+                            }).catch(() => undefined)
+                        }
                     }
                 } catch { /* ignore malformed event */ }
             }
@@ -153,7 +162,6 @@ export default function Harness() {
             closed = true
             source?.close()
             window.clearTimeout(reconnectTimer)
-            window.clearTimeout(refreshTimer)
         }
     }, [refresh])
 
