@@ -10,6 +10,7 @@ import sqlite3
 import time
 import threading
 import uuid
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
@@ -814,6 +815,30 @@ async def add_signal(payload: SignalInput) -> dict[str, Any]:
     return {**event, "signalStored": True, "schemaVersion": 1, "urgent": urgent, "readyAfterSeconds": 0 if urgent else BATCH_WINDOW_SECONDS}
 
 
+def ingest_feishu_dm(event_id: str, session_id: str, content: str, occurred_at: float) -> None:
+    """Internal-only ingress. The gateway has already authorized the sender."""
+    now = time.time()
+    priority = 1
+    urgent = _is_urgent_signal(content, priority)
+    with closing(_connect()) as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
+        existing = conn.execute("SELECT source,session_id FROM harness_events WHERE id=?", (event_id,)).fetchone()
+        if existing:
+            if (existing["source"], existing["session_id"]) != ("feishu", session_id):
+                raise ValueError("Feishu import ID conflict")
+        else:
+            queued = conn.execute("SELECT COUNT(*) FROM harness_events WHERE status='queued'").fetchone()[0]
+            if queued >= MAX_QUEUED_EVENTS:
+                raise HTTPException(429, "事件队列已满，请稍后重试")
+            # Deduplicate provider deliveries by ID, not text: two identical user messages are distinct.
+            conn.execute("INSERT INTO harness_events(id,source,session_id,content,priority,urgent,fingerprint,status,created_at) VALUES(?,?,?,?,?,?,?,'queued',?)",
+                         (event_id, "feishu", session_id, content, priority, int(urgent), event_id, now))
+            conn.execute("INSERT INTO harness_signals(event_id,modality,event_type,occurred_at) VALUES(?,'text','direct_message',?)", (event_id, occurred_at))
+    # Republish a metadata-only refresh if a prior attempt committed but failed to publish.
+    task_queue.publish_system_event("event_received", "harness", event_id,
+                                    {"event_id": event_id, "source": "feishu", "priority": priority, "urgent": urgent})
+
+
 @router.get("/stream")
 async def harness_stream(request: Request, after: str | None = Query(default=None)) -> StreamingResponse:
     return await events_stream(request, after)
@@ -1022,6 +1047,26 @@ def _rank_records(records: list[sqlite3.Row], fields: tuple[str, ...], terms: li
     return sorted(ranked, key=lambda pair: pair[0], reverse=True)
 
 
+def build_open_followup_preview() -> str:
+    """Read-only preview: omit notes, source text and closed items."""
+    limit = 10
+    with closing(_connect()) as conn:
+        rows = conn.execute(
+            "SELECT title,due_at FROM followup_items WHERE status='open' "
+            "ORDER BY due_at IS NULL,due_at ASC,priority DESC,updated_at DESC,id LIMIT ?", (limit + 1,)
+        ).fetchall()
+    if not rows:
+        return "没有待跟进事项。"
+    lines = ["待跟进事项（按截止时间排列）："]
+    for row in rows[:limit]:
+        title = " ".join(row["title"].split())[:120]
+        due = time.strftime("%m-%d %H:%M", time.localtime(row["due_at"])) if row["due_at"] is not None else "未设截止时间"
+        lines.append(f"- {title} · {due}")
+    if len(rows) > limit:
+        lines.append("还有更多事项，完整列表请查看 Harness 工作台。")
+    return "\n".join(lines)
+
+
 def _load_task_sources(prompt: str) -> tuple[list[tuple[int, sqlite3.Row]], list[tuple[int, sqlite3.Row]], list[tuple[int, sqlite3.Row]], int]:
     terms = _query_terms(prompt)
     with _connect() as conn:
@@ -1156,9 +1201,14 @@ def update_item(item_id: str, payload: FollowupPatch) -> dict[str, Any]:
     return {"ok": True}
 
 
+def _use_summary_model(events: list[dict[str, Any]]) -> bool:
+    # Even a mixed urgent batch must stay local if it contains private Feishu text.
+    return (not any(e["source"] == "feishu" for e in events)
+            and os.getenv("HARNESS_USE_LLM", "0") == "1" and bool(os.getenv("DEEPSEEK_API_KEY")))
+
+
 async def _summarize(events: list[dict[str, Any]]) -> tuple[str, int, str]:
-    text = "\n".join(f"[{e['source']} / priority {e['priority']}] {e['content']}" for e in events)
-    if os.getenv("HARNESS_USE_LLM", "0") != "1" or not os.getenv("DEEPSEEK_API_KEY"):
+    if not _use_summary_model(events):
         distinct: list[str] = []
         seen: set[str] = set()
         for event in events:
@@ -1168,6 +1218,7 @@ async def _summarize(events: list[dict[str, Any]]) -> tuple[str, int, str]:
                 seen.add(key)
                 distinct.append(content)
         return f"演示处理：合并 {len(events)} 条事件。\n\n重点：\n" + "\n".join(f"- {s[:360]}" for s in distinct), 0, "mock"
+    text = "\n".join(f"[{e['source']} / priority {e['priority']}] {e['content']}" for e in events)
     from deepseek import chat_completion
     response = await chat_completion(messages=[
         {"role": "system", "content": "你是个人事项跟进助手。归纳事件事实、潜在待办和需要用户确认的信息。不得将推测写成事实，不要擅自添加日期。"},
@@ -1227,7 +1278,12 @@ async def run_daily_rule_learning(now: float | None = None) -> dict[str, Any]:
     timestamp = now or time.time()
     run_id = str(uuid.uuid4())
     with _connect() as conn:
-        outputs = conn.execute("SELECT * FROM harness_proactive_outputs WHERE reviewed_at IS NOT NULL ORDER BY reviewed_at,id").fetchall()
+        outputs = conn.execute("""SELECT p.* FROM harness_proactive_outputs p
+            WHERE p.reviewed_at IS NOT NULL AND NOT EXISTS (
+                SELECT 1 FROM harness_events e WHERE e.id=p.event_id AND e.source='feishu'
+            ) AND NOT EXISTS (
+                SELECT 1 FROM harness_digest_pool d WHERE d.digest_id=p.id AND d.source='feishu'
+            ) ORDER BY p.reviewed_at,p.id""").fetchall()
         if not outputs:
             return {"status": "no_feedback", "exchangeCount": 0}
         output_ids = [row["id"] for row in outputs]
@@ -1305,7 +1361,7 @@ async def _process_events_unlocked(force: bool = False, event_ids: list[str] | N
             return {"processed": False, "reason": "no_ready_events"}
         rows = _dicts(candidates)
         calls_used = _daily_calls(conn)
-        will_call_model = os.getenv("HARNESS_USE_LLM", "0") == "1" and bool(os.getenv("DEEPSEEK_API_KEY"))
+        will_call_model = _use_summary_model(rows)
         if will_call_model and calls_used >= DAILY_CALL_BUDGET:
             return {"processed": False, "reason": "daily_model_budget_exhausted", "dailyCalls": calls_used, "dailyBudget": DAILY_CALL_BUDGET}
         ids = [r["id"] for r in rows]

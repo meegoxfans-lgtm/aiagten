@@ -168,6 +168,29 @@ def _write_tx() -> Iterator[sqlite3.Connection]:
         conn.close()
 
 
+class TaskTransaction:
+    """Allow local adapters to atomically write their own ledger with task changes."""
+
+    def __init__(self, connection: sqlite3.Connection) -> None:
+        self.connection = connection
+
+    def enqueue(self, kind: str, title: str, payload: dict[str, Any], *, task_id: str,
+                now: float, max_attempts: int = DEFAULT_MAX_ATTEMPTS) -> str:
+        _enqueue_in_tx(self.connection, task_id, kind, title, payload, max_attempts, now)
+        return task_id
+
+    def cancel(self, task_id: str, *, now: float) -> str | None:
+        return _cancel_in_tx(self.connection, task_id, now)
+
+
+@contextmanager
+def task_transaction() -> Iterator[TaskTransaction]:
+    """For same-database ledgers only; do not perform network I/O inside this scope."""
+    init_db()
+    with _write_tx() as conn:
+        yield TaskTransaction(conn)
+
+
 def _publish_system_event(conn: sqlite3.Connection, kind: str, source: str, entity_id: str, payload: dict[str, Any], now: float | None = None) -> str:
     return event_bus.publish("tasks" if source == "worker" else "harness", kind, entity_id, payload, source=source, conn=conn, now=now)
 
@@ -204,7 +227,7 @@ def _insert_event(
     task = conn.execute("SELECT kind,status,title,current_step,result_json,error,created_at FROM background_tasks WHERE id=?", (task_id,)).fetchone()
     payload = {"task_id": task_id, "progress": int(progress), "message": message[:4000], "level": level}
     if task:
-        payload.update({"kind": task["kind"], "task_kind": task["kind"], "task_created_at": task["created_at"], "status": status or task["status"], "title": task["title"], "current_step": current_step if current_step is not None else task["current_step"], "result": result if result is not None else _parse_result(task["result_json"]), "error": error if error is not None else task["error"]})
+        payload.update({"kind": task["kind"], "task_kind": task["kind"], "task_created_at": task["created_at"], "status": status or task["status"], "title": task["title"], "current_step": current_step if current_step is not None else task["current_step"], "result": result if result is not None else decode_task_result(task["result_json"]), "error": error if error is not None else task["error"]})
     _publish_system_event(conn, "task_progress", "worker", task_id, payload, now)
     if task and task["kind"] == "drawcast:render" and status == STATUS_COMPLETED:
         _publish_system_event(conn, "drawcast_render_completed", "worker", task_id, payload, now)
@@ -220,7 +243,7 @@ def _parse_json(raw: str, default: Any) -> Any:
     return data if isinstance(data, type(default)) else default
 
 
-def _parse_result(raw: str) -> Any:
+def decode_task_result(raw: str) -> Any:
     if not raw:
         return None
     try:
@@ -238,7 +261,7 @@ def _row_to_task(row: sqlite3.Row, events: list[dict[str, Any]] | None = None) -
         "status": row["status"],
         "progress": row["progress"],
         "current_step": row["current_step"],
-        "result": _parse_result(row["result_json"]),
+        "result": decode_task_result(row["result_json"]),
         "error": row["error"],
         "attempts": row["attempts"],
         "max_attempts": row["max_attempts"],
@@ -264,13 +287,17 @@ def enqueue(kind: str, title: str, payload: dict[str, Any] | None = None, *, max
     now = time.time()
     init_db()
     with _write_tx() as conn:
-        conn.execute(
-            "INSERT INTO background_tasks(id,kind,title,payload_json,status,progress,current_step,created_at,updated_at,max_attempts) "
-            "VALUES(?,?,?,?,?,?,?,?,?,?)",
-            (task_id, kind, title, json.dumps(payload or {}, ensure_ascii=False, default=str), STATUS_PENDING, 0, "等待后台执行", now, now, max(1, int(max_attempts))),
-        )
-        _insert_event(conn, task_id, 0, "任务已入队", "info", now)
+        _enqueue_in_tx(conn, task_id, kind, title, payload, max_attempts, now)
     return task_id
+
+
+def _enqueue_in_tx(conn: sqlite3.Connection, task_id: str, kind: str, title: str, payload: dict[str, Any] | None, max_attempts: int, now: float) -> None:
+    conn.execute(
+        "INSERT INTO background_tasks(id,kind,title,payload_json,status,progress,current_step,created_at,updated_at,max_attempts) "
+        "VALUES(?,?,?,?,?,?,?,?,?,?)",
+        (task_id, kind, title, json.dumps(payload or {}, ensure_ascii=False, default=str), STATUS_PENDING, 0, "等待后台执行", now, now, max(1, int(max_attempts))),
+    )
+    _insert_event(conn, task_id, 0, "任务已入队", "info", now)
 
 
 def _claim_rows(conn: sqlite3.Connection, worker_id: str, now: float, *, task_id: str | None = None) -> list[sqlite3.Row]:
@@ -496,27 +523,29 @@ def cancel(task_id: str) -> str | None:
     now = time.time()
     init_db()
     with _write_tx() as conn:
-        row = conn.execute("SELECT status, progress FROM background_tasks WHERE id=?", (task_id,)).fetchone()
-        if row is None:
-            return None
-        status = row["status"]
-        if status in TERMINAL_STATUSES:
-            return status
-        if status == STATUS_PENDING:
-            conn.execute(
-                "UPDATE background_tasks SET status=?,finished_at=?,current_step=?,updated_at=? WHERE id=? AND status=?",
-                (STATUS_CANCELLED, now, "已停止", now, task_id, STATUS_PENDING),
-            )
-            _insert_event(conn, task_id, row["progress"], "任务在排队阶段被取消", "warn", now, status=STATUS_CANCELLED, current_step="已停止")
-            return STATUS_CANCELLED
-        if status == STATUS_CANCELLING:
-            return STATUS_CANCELLING
+        return _cancel_in_tx(conn, task_id, now)
+
+
+def _cancel_in_tx(conn: sqlite3.Connection, task_id: str, now: float) -> str | None:
+    row = conn.execute("SELECT status, progress FROM background_tasks WHERE id=?", (task_id,)).fetchone()
+    if row is None:
+        return None
+    status = row["status"]
+    if status in TERMINAL_STATUSES or status == STATUS_CANCELLING:
+        return status
+    if status == STATUS_PENDING:
         conn.execute(
-            "UPDATE background_tasks SET status=?,current_step=?,updated_at=? WHERE id=? AND status=?",
-            (STATUS_CANCELLING, "等待停止", now, task_id, STATUS_RUNNING),
+            "UPDATE background_tasks SET status=?,finished_at=?,current_step=?,updated_at=? WHERE id=? AND status=?",
+            (STATUS_CANCELLED, now, "已停止", now, task_id, STATUS_PENDING),
         )
-        _insert_event(conn, task_id, row["progress"], "已收到停止请求，等待 Worker 在检查点终止", "warn", now, status=STATUS_CANCELLING, current_step="等待停止")
-        return STATUS_CANCELLING
+        _insert_event(conn, task_id, row["progress"], "任务在排队阶段被取消", "warn", now, status=STATUS_CANCELLED, current_step="已停止")
+        return STATUS_CANCELLED
+    conn.execute(
+        "UPDATE background_tasks SET status=?,current_step=?,updated_at=? WHERE id=? AND status=?",
+        (STATUS_CANCELLING, "等待停止", now, task_id, STATUS_RUNNING),
+    )
+    _insert_event(conn, task_id, row["progress"], "已收到停止请求，等待 Worker 在检查点终止", "warn", now, status=STATUS_CANCELLING, current_step="等待停止")
+    return STATUS_CANCELLING
 
 
 def cancel_if_pending(task_id: str) -> bool:

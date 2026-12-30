@@ -54,6 +54,9 @@ jobs:
       - name: Harness 多数据源采集测试
         run: python test_harness_sensor.py
 
+      - name: 飞书本人私聊网关离线测试
+        run: python test_feishu_gateway.py
+
       - name: Outbox 游标事件表与 SSE 续传测试
         run: python test_event_stream.py
 

@@ -108,6 +108,11 @@ async def _harness_task_handler(ctx: TaskContext) -> dict[str, Any]:
     task_type = str(ctx.payload.get("task_type") or ctx.kind.split(":", 1)[-1] or "memory_summary")
     ctx.progress(10, "解析任务要求")
     ctx.check_cancelled()
+    if ctx.kind == "harness:followup_list":
+        ctx.progress(35, "查询待跟进事项")
+        text = await asyncio.to_thread(harness.build_open_followup_preview)
+        ctx.check_cancelled()
+        return {"text": text}
     ctx.progress(35, "检索本地记忆、事件和事项")
     sources = await asyncio.to_thread(harness._load_task_sources, prompt)
     ctx.check_cancelled()
@@ -262,6 +267,7 @@ def _load_builtin_handlers() -> None:
     if not _HANDLERS:
         register_handler("harness:memory_summary", _harness_task_handler)
         register_handler("harness:event_digest", _harness_task_handler)
+        register_handler("harness:followup_list", _harness_task_handler)
         register_handler("rdm:retrain", _rdm_retrain_handler)
         register_handler("perception:transcribe", _transcribe_audio_handler)
         register_handler("drawcast:prepare", _drawcast_prepare_handler)

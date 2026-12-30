@@ -481,7 +481,32 @@ python harness_sensor.py log ./app.log --send           # 提交最近 5 条符�
 
 日志只读取明确指定的单个 UTF-8 文件末尾 64 KiB，默认最多选 5 条完整告警行，不扫描目录或后台轮询。采集器会拦截部分常见密码、密钥和令牌格式，但无法识别所有敏感信息；不要选择包含客户信息或凭据的整份日志。剪贴板无需额外依赖包，但 Python 必须带 Tk 且能访问桌面。
 
-其他本机程序可向 `POST /api/harness/signals` 发送 JSON，例如 `{"source":"my_program","modality":"system","event_type":"job_completed","content":"离线任务完成","priority":1,"event_id":"job-123"}`。重试请复用稳定的 `event_id`；`signalStored: true` 表示已保存，`duplicate: true` 表示接口判定为重复。这个接口用于本机集成，不应把未经鉴权的入口直接暴露给公网。邮件、日历及聊天平台尚未接入。
+其他本机程序可向 `POST /api/harness/signals` 发送 JSON，例如 `{"source":"my_program","modality":"system","event_type":"job_completed","content":"离线任务完成","priority":1,"event_id":"job-123"}`。重试请复用稳定的 `event_id`；`signalStored: true` 表示已保存，`duplicate: true` 表示接口判定为重复。这个接口用于本机集成，不应把未经鉴权的入口直接暴露给公网。邮件、日历尚未接入；飞书私聊控制使用下面的独立网关。
+
+## 飞书本人私聊控制
+
+网关默认关闭，使用飞书自建应用的 WebSocket 长连接，不需要公网回调或暴露本机 API。首版仅支持 SQLite 队列，复用同一个独立 Worker 和 Harness 工作台，不监听群聊或历史消息。
+
+1. 在[飞书开放平台](https://open.feishu.cn/document/develop-an-echo-bot/faq?lang=zh-CN)创建企业自建应用，开启机器人能力，把应用可用范围限制为本人。权限仅需要 `im:message.p2p_msg:readonly` 与 `im:message:send_as_bot`。
+2. 安装可选依赖 `python -m pip install lark-oapi`。在本机环境变量或未跟踪的 `.env` 中配置 `FEISHU_APP_ID`、`FEISHU_APP_SECRET`、`FEISHU_OWNER_OPEN_ID` 和 `FEISHU_GATEWAY_ENABLED=1`。`open_id` 必须是该自建应用下的本人标识；不同应用的 `open_id` 不能混用，也不要把 App Secret 贴到聊天或提交到 Git。
+3. 在项目目录启动 `python feishu_gateway.py`，在应用后台保存长连接方式并订阅 `im.message.receive_v1`，按后台流程发布使配置生效。网关、Web 和 Worker 必须使用同一个 `TASK_DB_PATH` 和 `HARNESS_DB_PATH`；确认 Worker 已运行，不需要重复启动。若服务启动时用命令行环境变量指定了数据库，网关也要继承相同配置。
+4. 私聊机器人发 `帮助`，然后用一条非敏感主题做验证。
+
+| 指令 | 作用 |
+| --- | --- |
+| `运行 记忆总结 项目A` | 启动现有 Harness 记忆总结任务 |
+| `运行 事件简报 项目A` | 启动现有 Harness 事件简报任务 |
+| `查看待跟进事项` | 只读预览最多 10 条开放事项，按截止时间排序，仅回复标题和截止时间，不包含备注 |
+| `进度 <任务ID>` | 查看这个私聊创建的任务及结果预览 |
+| `取消 <任务ID>` | 取消排队任务，或请求正在执行的任务在检查点停止 |
+
+只接受配置的本人账号私发的文本消息；不能查询或取消其他会话、Web 端创建的任务，也不提供任意工具或终端执行。回执写入同一个 SQLite 库后再发送，失败最多尝试六次；飞书回复去重窗口为一小时，长时间离线后的回执不是严格只发一次。失败或预览截断时在本地工作台查看完整结果。启用即允许白名单任务的结果预览发回该飞书私聊；不要用于不应传到飞书的敏感资料。
+
+### 把飞书私聊文本同步到 Harness
+
+在网关的本机配置中额外设置 `FEISHU_SYNC_DM_TEXT=1` 并重启网关。本人之后发给机器人的普通文本会进入 Harness 工作台的事件列表，来源为 `feishu`。例如发「明天跟进项目A」，可以由现有本地规则生成跟进事项。普通文本不自动回复，命令及命令回复不会入库为 Harness 对话事件。
+
+只接新收到的私聊文本，不回填历史，不读取群聊、其他联系人对话或附件，不同步网页聊天会话。消息正文按飞书消息 ID 去重：重复投递只入库一次，但主动发送两条相同文本会保留两条。同步失败会退避重试，停用后暂停同步，不删除已存记录；积压超过上限会回复提示重发。成功导入后清空队列里的临时正文，正式记录仍在本机 Harness 库。包含飞书事件的批次只做本地摘要；由该类事件产生的提醒反馈不用于模型学习。Harness 工作台仍应限制为本人可访问。
 
 ## 统一进化总控
 
