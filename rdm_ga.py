@@ -418,7 +418,7 @@ def check_args(case: dict[str, Any], decision: rdm.Decision) -> bool:
     """工具题额外校验参数，防止「选对工具、抽错参数」蒙混过关。"""
     spec = case.get("check")
     if not spec:
-        return True
+        return not case.get("check_required", False)
     args = decision.args or {}
 
     if spec["kind"] == "calc":
@@ -648,11 +648,51 @@ def export_best_overlay(result: dict[str, Any], out_path: Path | str = OUT_DIR /
     return path
 
 
+def load_cases() -> list[dict[str, Any]]:
+    """Load built-in and user-recorded boundary cases, deduplicated by id."""
+    cases = list(CASES)
+    custom_path = OUT_DIR / "custom_cases.json"
+    if custom_path.is_file():
+        try:
+            custom = json.loads(custom_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise ValueError(f"GA 自定义评估集读取失败：{exc}") from exc
+        if not isinstance(custom, list):
+            raise ValueError("GA 自定义评估集必须是 JSON 数组")
+        seen_ids = {str(case.get("id", "")) for case in cases}
+        for index, case in enumerate(custom):
+            if not isinstance(case, dict) or not isinstance(case.get("text"), str) or not case["text"].strip():
+                raise ValueError(f"GA 自定义评估集第 {index + 1} 条缺少有效 text")
+            if case.get("expect") not in {"calculator", "unit_convert", "get_weather", "datetime", "get_location", "refuse", "clarify", "direct", "__llm__"}:
+                raise ValueError(f"GA 自定义评估集第 {index + 1} 条 expect 无效")
+            if case.get("split") not in {"train", "holdout"}:
+                raise ValueError(f"GA 自定义评估集第 {index + 1} 条 split 无效")
+            case_id = str(case.get("id") or f"custom-{index + 1}")
+            if case_id in seen_ids:
+                continue
+            item = {**case, "id": case_id, "text": case["text"].strip()}
+            if item.get("check_required") and not item.get("check"):
+                item["check"] = {"kind": "missing_required"}
+            check = item.get("check")
+            if check is not None:
+                if not isinstance(check, dict) or check.get("kind") not in {"calc", "unit", "weather"}:
+                    raise ValueError(f"GA 自定义评估集第 {index + 1} 条 check 格式无效")
+                required = {"calc": {"expr"}, "unit": {"from", "to"}, "weather": {"city"}}[check["kind"]]
+                if not required.issubset(check) or not all(isinstance(check[key], str) and check[key].strip() for key in required):
+                    raise ValueError(f"GA 自定义评估集第 {index + 1} 条 check 缺少有效参数")
+            if item["expect"] in {"calculator", "unit_convert", "get_weather"} and not check:
+                raise ValueError(f"GA 自定义评估集第 {index + 1} 条工具题缺少 check")
+            cases.append(item)
+            seen_ids.add(case_id)
+    return cases
+
+
 def run(pop_size: int, generations: int, seed: int, elite: int = 2,
         lock_threshold: bool = False, allow_patterns: bool = True) -> dict[str, Any]:
     rng = random.Random(seed)
-    train = [c for c in CASES if c["split"] == "train"]
-    holdout = [c for c in CASES if c["split"] == "holdout"]
+    cases = load_cases()
+    train = [c for c in cases if c["split"] == "train"]
+    holdout = [c for c in cases if c["split"] == "holdout"]
 
     base = base_genome()
     base_score, base_detail = evaluate(base, train)
@@ -793,7 +833,7 @@ def review_patterns(g: Genome) -> list[dict[str, Any]]:
       - 只命中一道题 → 大概率是在背题，不是学到一般化说法。
     """
     rows: list[dict[str, Any]] = []
-    universe = [(c["text"], c["id"], c["expect"]) for c in CASES]
+    universe = [(c["text"], c["id"], c["expect"]) for c in load_cases()]
     universe += [(p["text"], f"未见:{p['text']}", p["expect"]) for p in PROBES]
     for key, pat in added_patterns(g):
         try:
