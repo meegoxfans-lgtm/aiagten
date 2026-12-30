@@ -54,6 +54,9 @@ jobs:
       - name: Outbox 游标事件表与 SSE 续传测试
         run: python test_event_stream.py
 
+      - name: 三层进化晋升与回滚测试
+        run: python test_evolution.py
+
       - name: Agent 单元测试
         run: python test_agent.py --unit
 

@@ -155,9 +155,7 @@ def promote_result(result: dict[str, Any]) -> dict[str, Any]:
             failures = _run_checks(candidate)
             if failures:
                 return {"promoted": False, "reason": "候选配置未通过回归门禁，线上配置未改变", "details": failures[0]}
-            current_version = str(current.get("version", "base"))
-            saved = rdm_store._save_active_locked(config, backup=True)
-            rdm_store._append_audit("PROMOTE", str(saved.get("version", "?")), current_version, "GA candidate passed regression gates")
+            saved = rdm_store.STORE.persist(config, note="GA candidate passed regression gates")
             return {"promoted": True, "version": saved["version"], "active": str(active)}
         finally:
             candidate.unlink(missing_ok=True)

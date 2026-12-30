@@ -11,7 +11,7 @@ import KbQA from './components/KbQA'
 import VoiceChat from './components/VoiceChat'
 import RagEval from './components/RagEval'
 import ReasoningTrace from './components/ReasoningTrace'
-import Harness from './components/Harness'
+import Harness, { type StreamEvent } from './components/Harness'
 import { useChat } from './hooks/useChat'
 import { useConversations } from './hooks/useConversations'
 import { useInputHistory } from './hooks/useInputHistory'
@@ -21,6 +21,35 @@ import type { UploadedFile, StructuredRequest, AtReference } from './types'
 export default function App() {
     const [view, setView] = useState<View>('chat')
     const [mode, setMode] = useState('auto')
+    const [message, setMessage] = useState('')
+    const [background, setBackground] = useState<StreamEvent[]>([])
+    const [notice, setNotice] = useState('')
+    const noticeTimer = useRef<number | undefined>(undefined)
+    useEffect(() => {
+        if (view === 'harness') return
+        return window.subscribeSystemEvents({
+            onState: () => undefined,
+            onFallback: () => {
+                void fetch('/api/tasks?limit=20').then(r => r.ok ? r.json() : null).then(data => {
+                    if (!data) return
+                    setBackground(current => current.map(task => {
+                        const row = data.tasks.find((item: { id: string }) => item.id === task.task_id)
+                        return row ? { ...task, progress: row.progress, status: row.status } : task
+                    }))
+                }).catch(() => undefined)
+            },
+            onEvent: update => {
+                if (update.kind === 'task_progress' && update.task_id) {
+                    setBackground(current => [update, ...current.filter(row => row.task_id !== update.task_id)].slice(0, 5))
+                } else if (update.kind === 'tell_now' || update.kind === 'digest_ready') {
+                    setNotice(update.content || update.decision?.reason || '有一条新的主动提醒')
+                    window.clearTimeout(noticeTimer.current)
+                    noticeTimer.current = window.setTimeout(() => setNotice(''), 7000)
+                }
+            },
+        })
+    }, [view === 'harness'])
+    useEffect(() => () => window.clearTimeout(noticeTimer.current), [])
     const [clientIP, setClientIP] = useState<string | null>(null)
     const [uploadedFiles, setUploadedFiles] = useState<UploadedFile[]>([])
     const [atRefs, setAtRefs] = useState<AtReference[]>(atReferences)
@@ -111,7 +140,7 @@ export default function App() {
     }, [chat, conversations])
 
     // ─── 发送消息 ──────────────────────────────────────
-    const handleSend = useCallback(async (rawText: string, structured: StructuredRequest) => {
+    const handleSend = useCallback(async (rawText: string, structured: StructuredRequest | null) => {
         inputHistory.addToHistory(rawText)
 
         const sessionContext: { sessionId: string; conversationId?: string; createConversation?: boolean } = {
@@ -277,6 +306,17 @@ export default function App() {
                     view={view}
                     onSetView={setView}
                 />
+                {message && <div className="harness-notice" role="status" onClick={() => setMessage('')}>{message}</div>}
+                {view !== 'harness' && (notice || background.length > 0) && <aside className="harness-toast-stack" aria-live="polite">
+                    {notice && <div className="harness-toast"><b>主动提醒</b><div className="harness-toast-body">{notice}</div></div>}
+                    {background.length > 0 && <details className="harness-toast">
+                        <summary>后台任务 · {background.length} 条最近更新</summary>
+                        {background.map(task => <div key={task.task_id} className="harness-toast-body">
+                            {task.title || '后台任务'} · {task.status} · {task.progress ?? 0}%
+                            <div className="harness-progress"><i style={{ width: `${task.progress ?? 0}%` }} /></div>
+                        </div>)}
+                    </details>}
+                </aside>}
                 {view === 'trace' ? (
                     <div className="flex-1 overflow-auto trace-view-container">
                         <ErrorBoundary>

@@ -22,6 +22,14 @@ async def run() -> int:
         passed += int(bool(condition))
         print(f"  [{'PASS' if condition else 'FAIL'}] {name}")
 
+    async def staged_runner(node, context):
+        return NodeResult(output='staging-ok', usage={})
+
+    for profile in filter(None, os.getenv('WORKFLOW_GATE_PROFILES', '').split(',')):
+        graph = workflow_store.load_workflow(profile)
+        result = await execute_workflow(graph, {'text': 'staging regression'}, runner=staged_runner)
+        expect(f'staged {profile} executes without truncation', result['status'] == 'completed' and not result['truncated'])
+
     base = {
         "id": "test-dag", "max_hops": 4, "max_total_tokens": 100,
         "nodes": [

@@ -463,10 +463,17 @@ python worker.py --arq     # ARQ Worker 模式（TASK_BROKER=arq，需 Redis）
 
 `app.py` 与独立 `worker.py` 内存隔离，因此不依赖 Redis / WebSocket 内存广播，而是用 SQLite WAL 游标事件表做 Outbox：
 
-- 写入方（`worker.py` 的任务进度 / 完成状态，以及 Harness 的 `tell_now` / `digest_ready` 等决策）统一落库 `system_events`（`seq INTEGER PRIMARY KEY AUTOINCREMENT`，WAL 模式，保留最近 2000 条）；
-- Web 进程 `GET /api/events/stream`（也挂在 `/api/harness/stream`）每 `HARNESS_SSE_POLL_SECONDS`（默认 0.2 秒）按 `seq` 游标增量读，以 SSE 推送；支持 `?after=<seq>` 与标准 `Last-Event-ID` 请求头断点续传，首次连接从 `/api/harness/status` 返回的 `eventStream.latestSeq` 开始，不重放历史提醒；
-- 浏览器 `EventSource` 监听后：`task_progress` 局部刷新进度条（不整页刷新），`tell_now` / `digest_ready` 弹出即时提醒 Toast；断线时临时降级为 3 秒轮询并指数退避重连，重连携带 `after` / `Last-Event-ID` 游标补回丢失事件，恢复后自动停止降级轮询；
+- `event_bus.py` 统一写入 `system_events`：原位迁移保留自增 `seq`（SSE `id`），添加 `topic` 和 `event_type`；任务状态和事件在同一事务写入。每分钟清理超过 1 小时的事件，并沿用最多 2000 条的容量限制。Harness 业务状态位于另一数据库，提交后再发布提醒，不承诺跨库原子性；
+- `GET /api/events/stream?topic=tasks` 或 `?topic=harness` 返回命名 SSE（`id/event/data`，空闲 15 秒发送注释心跳）；不指定主题时用 `?format=named` 同时订阅两种主题。原无主题无格式参数和 `/api/harness/stream` 保持 `onmessage` 兼容。命名流中 `Last-Event-ID` 优先于初次连接的 `?after=<seq>`；只补发仍在保留窗口内的事件；
+- `/harness` 和 React 主页面复用 `static/system-events.js`，按任务 ID 更新进度并展示即时提醒和汇总。连接异常时才启动 5 秒兜底轮询，原生 `EventSource` 重连后停止轮询并补查一次当前状态。每个页面最多一条连接，暂未实现多标签共用；
 - 回归验证：`python test_event_stream.py`（含独立进程写入 → WAL → Web SSE 200ms 增量读的跨进程用例）。
+
+## 统一进化总控
+
+- `python evolution.py status`：查看 Prompt、RDM 和 Workflow 三档的有效版本、父版本与最近一次晋升/回滚。
+- `python evolution.py loop --target rdm`：只运行 RDM；`python evolution.py loop --target all --workflow-report path/to/report.json` 按 Prompt → RDM → Workflow 运行。也可用 `--workflow-cases path/to/cases.json --workflow-evaluator module:function` 生成新 GA 结果；评估器必须是本地可信模块，返回含分数、实际成本和工作流执行结果的记录。缺少 Workflow 输入时不启动全量循环。定时任务可配置 `EVOLUTION_WORKFLOW_REPORT`，或同时配置 `EVOLUTION_WORKFLOW_CASES` 和 `EVOLUTION_WORKFLOW_EVALUATOR`。
+- `python evolution.py rollback --target workflow --profile eco --to 1`：仅回滚指定档位；省略版本使用历史版本。Prompt、RDM 可用 `--to base` 停用覆盖层。
+- 三层沿用原数据目录，统一使用 `active_overlay.json`、`versions/` 和 `audit.jsonl`。Workflow 候选在隔离的临时仓库激活并跑 `test_workflow.py`；失败只回滚临时仓库，生产版不变；通过后一次原子替换发布档位清单。
 
 ## 项目结构
 

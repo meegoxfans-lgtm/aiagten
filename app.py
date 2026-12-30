@@ -28,7 +28,8 @@ from routers import harness as harness_router
 from routers import ga_feedback as ga_feedback_router
 from routers import tasks as tasks_router
 from routers import rdm_feedback as rdm_feedback_router
-from harness import start_worker, stop_worker, events_stream
+from harness import start_worker, stop_worker
+from routers import events as events_router
 from contextlib import asynccontextmanager
 
 def _warmup_rdm_semantic() -> None:
@@ -56,9 +57,12 @@ async def lifespan(_: FastAPI):
             await asyncio.to_thread(ensure_worker_process)
     except Exception:
         pass
+    cleanup = asyncio.create_task(task_queue.event_bus.cleanup_forever())
     try:
         yield
     finally:
+        cleanup.cancel()
+        await asyncio.gather(cleanup, return_exceptions=True)
         await stop_worker()
 
 
@@ -70,11 +74,7 @@ app.include_router(harness_router.router)
 app.include_router(ga_feedback_router.router)
 app.include_router(tasks_router.router)
 app.include_router(rdm_feedback_router.router)
-
-
-@app.get("/api/events/stream")
-async def events_stream_endpoint(request: Request, after: str | None = None):
-    return await events_stream(request, after)
+app.include_router(events_router.router)
 
 
 # 静态文件 - React 构建产物优先，旧版静态文件作为回退

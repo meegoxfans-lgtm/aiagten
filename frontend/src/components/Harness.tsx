@@ -20,12 +20,20 @@ type Snapshot = {
     guideline: Guideline; proactiveOutputs: ProactiveOutput[]; watchPaths: WatchPath[]
     eventStream?: { path?: string; durable?: boolean; retainedEvents?: number; latestSeq?: number; pollSeconds?: number; heartbeatSeconds?: number }
 }
-type StreamEvent = {
-    id?: string; kind?: string; task_id?: string; progress?: number; message?: string
-    status?: string; title?: string; current_step?: string; result?: string | null; error?: string | null
+export type StreamEvent = {
+    id?: string; kind?: string; task_id?: string; task_kind?: string; task_created_at?: number; progress?: number; message?: string
+    status?: string; title?: string; current_step?: string; result?: string | { text?: string } | null; error?: string | null
     content?: string; count?: number; decision?: { reason?: string; action?: string }
 }
 type ToastItem = { id: string; title: string; body: string; tone: 'info' | 'warn' | 'error' }
+declare global {
+    interface Window {
+        subscribeSystemEvents(options: {
+            after?: number; onEvent: (event: StreamEvent, id: string) => void
+            onState: (state: 'live' | 'polling') => void; onFallback: () => void
+        }): () => void
+    }
+}
 
 type TabKey = 'home' | 'memories' | 'tasks' | 'events' | 'rules' | 'watch'
 
@@ -127,8 +135,7 @@ export default function Harness() {
     }, [])
 
     const [toasts, setToasts] = useState<ToastItem[]>([])
-    const [streamState, setStreamState] = useState<'live' | 'polling'>('live')
-    const lastEventSeq = useRef<number | null>(null)
+    const [streamState, setStreamState] = useState<'connecting' | 'live' | 'polling'>('connecting')
     const seenToasts = useRef<Set<string>>(new Set())
 
     const pushToast = useCallback((title: string, body: string, id: string, tone: ToastItem['tone'] = 'info') => {
@@ -143,81 +150,41 @@ export default function Harness() {
     }, [])
 
     const applyTaskProgress = useCallback((update: StreamEvent) => {
-        if (!update.task_id) return
-        const status = update.status?.toLowerCase()
         const current = snapshotRef.current
-        const exists = current?.tasks.some(task => task.id === update.task_id) ?? false
-        if (current && exists) {
-            const next = { ...current, tasks: current.tasks.map(task => task.id === update.task_id ? { ...task, progress: update.progress ?? task.progress, status: status ?? task.status, title: update.title ?? task.title, current_step: update.current_step ?? update.message ?? task.current_step, result: update.result ?? task.result, error: update.error ?? task.error } : task) }
-            snapshotRef.current = next
-            setSnapshot(next)
-        } else {
-            void api<TaskRow>(`/tasks/${update.task_id}`).then(task => {
-                const latest = snapshotRef.current
-                if (!latest || latest.tasks.some(item => item.id === task.id)) return
-                const next = { ...latest, tasks: [task, ...latest.tasks].slice(0, 50) }
-                snapshotRef.current = next
-                setSnapshot(next)
-            }).catch(() => undefined)
+        if (!update.task_id || !current || (update.task_kind && !update.task_kind.startsWith('harness:'))) return
+        const existing = current.tasks.find(task => task.id === update.task_id)
+        if (!existing && !update.task_kind) return
+        const status = update.status?.toLowerCase()
+        const task: TaskRow = {
+            id: update.task_id, prompt: existing?.prompt ?? '', created_at: existing?.created_at ?? update.task_created_at ?? 0,
+            progress: update.progress ?? existing?.progress ?? 0, status: status === 'pending' ? 'queued' : status ?? existing?.status ?? 'queued',
+            title: update.title ?? existing?.title ?? '', current_step: update.current_step ?? update.message ?? existing?.current_step,
+            result: typeof update.result === 'object' ? update.result?.text ?? null : update.result ?? existing?.result,
+            error: update.error ?? existing?.error,
         }
+        const next = { ...current, tasks: existing ? current.tasks.map(row => row.id === task.id ? task : row) : [task, ...current.tasks].slice(0, 50) }
+        snapshotRef.current = next
+        setSnapshot(next)
     }, [])
 
     useEffect(() => {
-        let reconnectTimer = 0
-        let pollTimer = 0
         let closed = false
-        let retries = 0
-        let source: EventSource | null = null
-        const stopFallback = () => {
-            if (pollTimer) { window.clearInterval(pollTimer); pollTimer = 0 }
-            setStreamState('live')
-        }
-        const startFallback = () => {
-            if (pollTimer) return
-            setStreamState('polling')
-            pollTimer = window.setInterval(() => { void refresh() }, 3000)
-        }
-        const connect = () => {
+        let unsubscribe: (() => void) | undefined
+        void refresh().then(() => {
             if (closed) return
-            const after = lastEventSeq.current ?? snapshotRef.current?.eventStream?.latestSeq ?? 0
-            source = new EventSource(`/api/events/stream?after=${after}`)
-            source.onopen = () => { retries = 0; stopFallback() }
-            source.onmessage = (event) => {
-                const seq = Number(event.lastEventId)
-                if (seq) lastEventSeq.current = Math.max(lastEventSeq.current ?? 0, seq)
-                try {
-                    const update = JSON.parse(event.data) as StreamEvent
-                    const key = String(seq || update.kind || 'event')
-                    if (update.kind === 'task_progress' && update.task_id) {
-                        applyTaskProgress(update)
-                    } else if (update.kind === 'tell_now' || update.kind === 'digest_ready') {
-                        const body = update.kind === 'digest_ready'
-                            ? String(update.content || `已汇总 ${update.count ?? 0} 条事件`).slice(0, 220)
-                            : String(update.content || update.decision?.reason || update.message || '有一条新的即时提醒').slice(0, 220)
-                        pushToast(update.kind === 'tell_now' ? '即时提醒' : '汇总简报', body, `${update.kind}:${key}`)
-                        void refresh()
-                    } else if (update.kind === 'batch_processed' || update.kind === 'candidates_ready' || update.kind === 'signal_processed') {
-                        void refresh()
+            unsubscribe = window.subscribeSystemEvents({
+                after: snapshotRef.current?.eventStream?.latestSeq, onState: setStreamState, onFallback: () => void refresh(),
+                onEvent: (update, id) => {
+                    if (update.kind === 'task_progress') { applyTaskProgress(update); return }
+                    if (update.kind === 'tell_now' || update.kind === 'digest_ready') {
+                        const body = update.content || update.decision?.reason || (update.kind === 'digest_ready' ? `已汇总 ${update.count ?? 0} 条事件` : '有一条新的即时提醒')
+                        pushToast(update.kind === 'tell_now' ? '即时提醒' : '汇总简报', body.slice(0, 220), `${update.kind}:${id}`)
                     }
-                } catch { /* ignore malformed event */ }
-            }
-            source.onerror = () => {
-                source?.close()
-                source = null
-                if (closed) return
-                startFallback()
-                const wait = Math.min(8000, 1000 * 2 ** Math.min(retries, 3))
-                retries += 1
-                reconnectTimer = window.setTimeout(connect, wait)
-            }
-        }
-        void refresh().then(connect)
-        return () => {
-            closed = true
-            source?.close()
-            window.clearTimeout(reconnectTimer)
-            if (pollTimer) window.clearInterval(pollTimer)
-        }
+                    if (['tell_now', 'digest_ready', 'event_received', 'worker_progress', 'batch_processed', 'candidates_ready', 'signal_processed'].includes(update.kind ?? '')) void refresh()
+                },
+            })
+        })
+        return () => { closed = true; unsubscribe?.() }
     }, [refresh, applyTaskProgress, pushToast])
 
     const run = useCallback(async (action: () => Promise<string | void>) => {
@@ -349,7 +316,7 @@ export default function Harness() {
                 <p>记住重要的人和事，提醒下一步；事件先整理，再按优先级唤醒模型。</p>
             </div>
             <div className="harness-heading-actions">
-                <span className={`harness-stream-state${streamState === 'polling' ? ' polling' : ''}`}>{streamState === 'live' ? '实时推送已连接' : '断线降级轮询中'}</span>
+                <span className={`harness-stream-state${streamState === 'polling' ? ' polling' : ''}`}>{streamState === 'live' ? '实时推送已连接' : streamState === 'polling' ? '断线降级轮询中' : '正在连接实时推送'}</span>
                 <button className="harness-primary" onClick={() => void processNow()}>立即处理队列</button>
             </div>
         </div>

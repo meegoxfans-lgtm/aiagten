@@ -55,25 +55,18 @@ _event_processing_lock: asyncio.Lock | None = None
 _urgent_wakeup: asyncio.Event | None = None
 _worker: asyncio.Task | None = None
 _signal_windows: dict[tuple[str, str], list[float]] = {}
-_stream_subscribers: set[asyncio.Queue[dict[str, Any]]] = set()
 _SCHEMA_READY_PATH: str | None = None
 _SCHEMA_LOCK = threading.Lock()
 
 
 async def _publish_stream(kind: str, data: dict[str, Any]) -> None:
-    event = {"id": str(uuid.uuid4()), "kind": kind, "created_at": time.time(), **data}
+    entity_id = str(data.get("event_id") or data.get("run_id") or data.get("digest_id") or "")
     try:
-        await asyncio.to_thread(task_queue.publish_system_event, kind, "harness", str(data.get("event_id") or data.get("run_id") or ""), data)
-    except Exception:
-        pass
-    stale: list[asyncio.Queue[dict[str, Any]]] = []
-    for queue in tuple(_stream_subscribers):
-        try:
-            queue.put_nowait(event)
-        except asyncio.QueueFull:
-            stale.append(queue)
-    for queue in stale:
-        _stream_subscribers.discard(queue)
+        await asyncio.to_thread(task_queue.event_bus.publish, "harness", kind, entity_id, data, source="harness")
+    except sqlite3.Error:
+        # Harness state is committed in a separate database; keep its API result intact.
+        import logging
+        logging.getLogger(__name__).exception("Unable to publish Harness event %s", kind)
 
 
 def _file_snapshot(path: str, recursive: bool = False) -> dict[str, Any]:
@@ -669,6 +662,9 @@ def _send_due_reminders(conn: sqlite3.Connection, now: float | None = None) -> i
 
 @router.get("/status")
 def status() -> dict[str, Any]:
+    # Capture the cursor before reading business state; changes during the snapshot
+    # must still be eligible for replay after the client subscribes.
+    latest_seq = task_queue.event_bus.latest_seq()
     with _connect() as conn:
         _send_due_reminders(conn)
         queued = conn.execute("SELECT COUNT(*) AS n FROM harness_events WHERE status='queued'").fetchone()["n"]
@@ -690,7 +686,7 @@ def status() -> dict[str, Any]:
                 "windowSeconds": BATCH_WINDOW_SECONDS, "queueLimit": MAX_QUEUED_EVENTS, "modelConfigured": bool(os.getenv("DEEPSEEK_API_KEY")),
                 "digest": {"pending": digest_pending, "minItems": DIGEST_MIN_ITEMS, "windowSeconds": DIGEST_WINDOW_SECONDS},
                 "eventStream": {"path": "/api/events/stream", "durable": True, "retainedEvents": 2000,
-                                "latestSeq": task_queue.latest_event_seq(),
+                                "latestSeq": latest_seq,
                                 "pollSeconds": SSE_POLL_SECONDS, "heartbeatSeconds": SSE_HEARTBEAT_SECONDS},
                 "stream": {"enabled": True, "heartbeatSeconds": SSE_HEARTBEAT_SECONDS},
                 "events": _dicts(recent), "runs": _dicts(runs), "items": _dicts(open_items),
@@ -838,42 +834,10 @@ def resolve_stream_cursor(after: str | None = None, last_event_id: str | None = 
 
 
 async def events_stream(request: Request, after: str | None = None) -> StreamingResponse:
-    """Outbox SSE：Web 进程每 SSE_POLL_SECONDS 增量读 SQLite system_events，并支持 Last-Event-ID 续传。"""
-    queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=100)
-    _stream_subscribers.add(queue)
-    last_event_id = request.headers.get("last-event-id")
-    async def stream():
-        last_heartbeat = time.monotonic()
-        await asyncio.to_thread(task_queue.init_db)
-        latest = await asyncio.to_thread(task_queue.latest_event_seq)
-        cursor = resolve_stream_cursor(after, last_event_id, latest=latest)
-        try:
-            yield ": connected\n\n"
-            while True:
-                if await request.is_disconnected():
-                    break
-                try:
-                    await asyncio.wait_for(queue.get(), timeout=SSE_POLL_SECONDS)
-                except asyncio.TimeoutError:
-                    pass
-                drained = 0
-                while True:
-                    system_events = await asyncio.to_thread(task_queue.events_after, cursor, 200)
-                    if not system_events:
-                        break
-                    for stored_event in system_events:
-                        cursor = max(cursor, int(stored_event["seq"]))
-                        event = {"id": str(stored_event["seq"]), "kind": stored_event["kind"], "source": stored_event["source"], "entity_id": stored_event["entity_id"], "created_at": stored_event["created_at"], **stored_event.get("payload", {})}
-                        yield f"id: {event['id']}\ndata: {json.dumps(event, ensure_ascii=False)}\n\n"
-                    drained += 1
-                    if len(system_events) < 200 or drained >= 5:
-                        break
-                if time.monotonic() - last_heartbeat >= SSE_HEARTBEAT_SECONDS:
-                    last_heartbeat = time.monotonic()
-                    yield ": heartbeat\n\n"
-        finally:
-            _stream_subscribers.discard(queue)
-    return StreamingResponse(stream(), media_type="text/event-stream", headers={"Cache-Control": "no-cache", "Connection": "keep-alive", "X-Accel-Buffering": "no"})
+    """Preserve unnamed onmessage frames for the original Harness endpoint."""
+    stream = task_queue.event_bus.subscribe_sse(after, request.headers.get("last-event-id"), topic=None,
+                                                named=False, poll=SSE_POLL_SECONDS, heartbeat=SSE_HEARTBEAT_SECONDS)
+    return StreamingResponse(stream, media_type="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
 
 @router.post("/proactive/outputs")

@@ -242,43 +242,7 @@ def record_rejection(genome: Any, reasons: list[str], *, judge: str, note: str =
 
 
 def rollback(to_version: int | str | None = None) -> dict[str, Any]:
-    store = prompt_store.load_store()
-    versions = store["versions"]
-    active = store.get("activeVersion")
-    if active is None:
-        raise ValueError("当前没有生效版本，无法回滚")
-    active_int = int(active)
-    if isinstance(to_version, str):
-        if to_version.strip().lower() in ("none", "base", "0"):
-            store["activeVersion"] = None
-            _append_history(store, {
-                "at": _now_iso(), "action": "rollback",
-                "fromVersion": active_int, "toVersion": None,
-            })
-            prompt_store.save_store(store)
-            return {"version": None, "fingerprint": None}
-        try:
-            to_version = int(to_version)
-        except ValueError as exc:
-            raise ValueError(f"无效的回滚目标：{to_version!r}（版本号或 none）") from exc
-    if to_version is None:
-        earlier = sorted(int(k) for k in versions if int(k) < active_int)
-        if not earlier:
-            raise ValueError("没有更早的版本可回滚；要停用当前版本请用 rollback --to none")
-        to_version = earlier[-1]
-    if str(to_version) not in versions:
-        raise ValueError(f"版本 {to_version} 不存在")
-    if to_version == active_int:
-        raise ValueError("目标版本就是当前生效版本")
-    store["activeVersion"] = to_version
-    entry = versions[str(to_version)]
-    _append_history(store, {
-        "at": _now_iso(), "action": "rollback",
-        "fromVersion": active_int, "toVersion": to_version,
-        "fingerprint": entry.get("fingerprint"),
-    })
-    prompt_store.save_store(store)
-    return entry
+    return prompt_store.rollback(to_version)
 
 
 # ─── 发现问题：失败案例入评估集 ─────────────────────────

@@ -153,9 +153,46 @@ def main() -> int:
     html = open(os.path.join(ROOT, "static", "harness.html"), encoding="utf-8").read()
     expect("静态页监听 task_progress 并局部刷新", "applyTaskProgress" in html and 'data-task-id' in html)
     expect("静态页弹出即时提醒 Toast", "popToast" in html and "toastStack" in html and "tell_now" in html)
-    expect("静态页断线降级轮询 + 游标重连", "startFallback" in html and "setInterval(()=>refresh(),3000)" in html and "lastEventSeq" in html)
+    from pathlib import Path
+    helper = (Path(ROOT) / "static/system-events.js").read_text(encoding="utf-8")
+    expect("静态页复用原生断线重连与五秒兜底", "subscribeSystemEvents" in html and "setInterval(onFallback, 5000)" in helper and "source.onerror = startFallback" in helper)
     react = open(os.path.join(ROOT, "frontend", "src", "components", "Harness.tsx"), encoding="utf-8").read()
-    expect("React 版局部进度刷新 + Toast + 降级轮询", all(k in react for k in ("applyTaskProgress", "pushToast", "harness-toast", "startFallback", "lastEventSeq")))
+    expect("React 版局部进度刷新 + Toast + 统一订阅", all(k in react for k in ("applyTaskProgress", "pushToast", "harness-toast", "subscribeSystemEvents")))
+
+    async def named_cases():
+        from routers.events import stream
+        response = await stream(FakeRequest({"last-event-id": str(seq2)}), "harness", str(seq1))
+        iterator = response.body_iterator
+        try:
+            await anext(iterator)
+            body = await asyncio.wait_for(anext(iterator), 2)
+            expect("命名 SSE + 主题过滤 + 请求头优先", f"id: {seq3}\nevent: tell_now\n" in body)
+        finally:
+            await iterator.aclose()
+    async def heartbeat_case():
+        iterator = task_queue.event_bus.subscribe_sse(None, None, topic="tasks", named=True, poll=0.01, heartbeat=0.03)
+        try:
+            await anext(iterator)
+            expect("空闲连接发送 SSE 注释心跳", await asyncio.wait_for(anext(iterator), 1) == ": heartbeat\n\n")
+        finally:
+            await iterator.aclose()
+    asyncio.run(named_cases())
+    asyncio.run(heartbeat_case())
+    with task_queue._connect() as conn:
+        conn.execute("UPDATE system_events SET created_at=? WHERE seq=?", (time.time() - 3601, seq1))
+    task_queue.event_bus.cleanup()
+    with task_queue._connect() as conn:
+        expect("物理清理超过一小时的事件", conn.execute("SELECT 1 FROM system_events WHERE seq=?", (seq1,)).fetchone() is None)
+    expect("topics 订阅不会收到其他主题", all(row["kind"] == "task_progress" for row in task_queue.event_bus.events_after(0, topic="tasks")))
+    import sqlite3
+    from contextlib import closing
+    from event_bus import SQLiteEventBus
+    with closing(sqlite3.connect(":memory:")) as legacy:
+        legacy.executescript("""CREATE TABLE system_events(seq INTEGER PRIMARY KEY AUTOINCREMENT, event_id TEXT NOT NULL UNIQUE, kind TEXT NOT NULL, source TEXT NOT NULL, entity_id TEXT NOT NULL, payload_json TEXT NOT NULL, created_at REAL NOT NULL);
+            INSERT INTO system_events VALUES(42,'old','task_progress','worker','task-old','{}',1);""")
+        SQLiteEventBus.install(legacy)
+        SQLiteEventBus.install(legacy)
+        expect("旧表原位迁移且保留序号", legacy.execute("SELECT seq,topic,event_type FROM system_events").fetchone() == (42, "tasks", "task_progress"))
 
     print(f"\n结果: {passed}/{total} 通过")
     return 0 if passed == total else 1

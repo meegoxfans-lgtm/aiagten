@@ -99,7 +99,7 @@ def evaluate_summary(workflow: dict[str, Any], cases: list[dict[str, Any]], *, c
         "accuracy": accuracy, "average_cost": cost, "latency_p95_ms": latency_p95,
         "scores": scores, "penalty": penalty, "scalar": scalar, "feasible": feasible,
         "truncated_cases": truncated, "failed_cases": failed, "node_complexity": node_count,
-        "token_average": sum(token_counts) / len(token_counts),
+        "token_average": sum(token_counts) / len(token_counts), "max_tokens": max(token_counts), "case_count": len(cases),
     }
 
 
@@ -244,9 +244,11 @@ async def evolve(base: dict[str, Any], cases: list[dict[str, Any]], evaluator: C
         return candidate
 
     started = time.perf_counter()
-    population = [Individual(base)]
+    baseline = await evaluate_one(base)
+    bounded_base = {**base, "max_total_tokens": min(int(base.get("max_total_tokens") or max_total_tokens), max_total_tokens)}
+    population = [Individual(bounded_base)]
     while len(population) < population_size:
-        population.append(Individual(_mutate(base, rng)))
+        population.append(Individual(_mutate(bounded_base, rng)))
     for _ in range(generations):
         population = await asyncio.gather(*(evaluate_one(item.workflow) for item in population))
         fronts = nondominated_sort(population)
@@ -255,7 +257,7 @@ async def evolve(base: dict[str, Any], cases: list[dict[str, Any]], evaluator: C
             _crowding(front)
             ordered = sorted(front, key=lambda item: item.crowding, reverse=True)
             for item in ordered:
-                if len(next_population) < population_size:
+                if len(next_population) < max(1, population_size // 2):
                     next_population.append(item)
         while len(next_population) < population_size:
             parent = rng.choice(next_population or population)
@@ -265,7 +267,7 @@ async def evolve(base: dict[str, Any], cases: list[dict[str, Any]], evaluator: C
     fronts = nondominated_sort(evaluated)
     front = fronts[0] if fronts else []
     recommendations = choose_recommendations(front, budget_max=budget_max, accuracy_min=accuracy_min)
-    directory = OUT_DIR
+    directory = Path(os.getenv("WORKFLOW_DATA_DIR", str(OUT_DIR)))
     directory.mkdir(parents=True, exist_ok=True)
     artifacts: dict[str, str | None] = {}
     for name, item in recommendations.items():
@@ -278,6 +280,8 @@ async def evolve(base: dict[str, Any], cases: list[dict[str, Any]], evaluator: C
     return {
         "pareto": [{"fingerprint": item.fingerprint(), "objectives": item.objectives, "metrics": item.metrics, "workflow": item.workflow} for item in front],
         "recommendations": {name: item.workflow if item else None for name, item in recommendations.items()},
+        "baseline": {"workflow": base, "metrics": baseline.metrics},
+        "recommendation_metrics": {name: item.metrics if item else None for name, item in recommendations.items()},
         "artifacts": artifacts, "stats": {"evaluations": calls, "cache_size": len(cache), "elapsed_seconds": round(time.perf_counter() - started, 3)},
     }
 

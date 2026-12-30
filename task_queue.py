@@ -29,7 +29,9 @@ import sqlite3
 import time
 import uuid
 import threading
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
+
+from event_bus import SQLiteEventBus
 from typing import Any, Iterator
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -135,9 +137,15 @@ def init_db() -> None:
     with _SCHEMA_LOCK:
         if _SCHEMA_READY_PATH == schema_path:
             return
-        with _connect() as conn:
+        with closing(_connect()) as conn:
             conn.executescript(_SCHEMA)
+            conn.execute("BEGIN IMMEDIATE")
+            with conn:
+                SQLiteEventBus.install(conn)
         _SCHEMA_READY_PATH = schema_path
+
+
+event_bus = SQLiteEventBus(_connect, init_db)
 
 
 def database_path() -> str:
@@ -161,39 +169,19 @@ def _write_tx() -> Iterator[sqlite3.Connection]:
 
 
 def _publish_system_event(conn: sqlite3.Connection, kind: str, source: str, entity_id: str, payload: dict[str, Any], now: float | None = None) -> str:
-    event_id = str(uuid.uuid4())
-    cursor = conn.execute(
-        "INSERT INTO system_events(event_id,kind,source,entity_id,payload_json,created_at) VALUES(?,?,?,?,?,?)",
-        (event_id, kind[:80], source[:80], entity_id[:160], json.dumps(payload, ensure_ascii=False, default=str), now or time.time()),
-    )
-    conn.execute("DELETE FROM system_events WHERE seq <= (SELECT COALESCE(MAX(seq),0)-2000 FROM system_events)")
-    return str(cursor.lastrowid)
+    return event_bus.publish("tasks" if source == "worker" else "harness", kind, entity_id, payload, source=source, conn=conn, now=now)
 
 
 def publish_system_event(kind: str, source: str, entity_id: str, payload: dict[str, Any]) -> str:
-    with _write_tx() as conn:
-        return _publish_system_event(conn, kind, source, entity_id, payload)
+    return event_bus.publish("tasks" if source == "worker" else "harness", kind, entity_id, payload, source=source)
 
 
 def latest_event_seq() -> int:
-    """返回 system_events 当前最大自增游标；空表返回 0。"""
-    with _connect() as conn:
-        row = conn.execute("SELECT COALESCE(MAX(seq),0) AS seq FROM system_events").fetchone()
-    return int(row["seq"])
+    return event_bus.latest_seq()
 
 
 def events_after(seq: int = 0, limit: int = 200) -> list[dict[str, Any]]:
-    with _connect() as conn:
-        rows = conn.execute("SELECT seq,event_id,kind,source,entity_id,payload_json,created_at FROM system_events WHERE seq>? ORDER BY seq LIMIT ?", (max(0, int(seq)), max(1, min(500, int(limit))))).fetchall()
-    result = []
-    for row in rows:
-        item = dict(row)
-        try:
-            item["payload"] = json.loads(item.pop("payload_json") or "{}")
-        except (TypeError, json.JSONDecodeError):
-            item["payload"] = {}
-        result.append(item)
-    return result
+    return event_bus.events_after(max(0, int(seq)), int(limit))
 
 
 def _insert_event(
@@ -213,12 +201,12 @@ def _insert_event(
         "INSERT INTO background_task_events(id,task_id,progress,message,level,created_at) VALUES(?,?,?,?,?,?)",
         (str(uuid.uuid4()), task_id, int(progress), message, level, now),
     )
-    task = conn.execute("SELECT kind,status,title,current_step,result_json,error FROM background_tasks WHERE id=?", (task_id,)).fetchone()
+    task = conn.execute("SELECT kind,status,title,current_step,result_json,error,created_at FROM background_tasks WHERE id=?", (task_id,)).fetchone()
     payload = {"task_id": task_id, "progress": int(progress), "message": message[:4000], "level": level}
     if task:
-        payload.update({"kind": task["kind"], "status": status or task["status"], "title": task["title"], "current_step": current_step if current_step is not None else task["current_step"], "result": result if result is not None else _parse_result(task["result_json"]), "error": error if error is not None else task["error"]})
+        payload.update({"kind": task["kind"], "task_kind": task["kind"], "task_created_at": task["created_at"], "status": status or task["status"], "title": task["title"], "current_step": current_step if current_step is not None else task["current_step"], "result": result if result is not None else _parse_result(task["result_json"]), "error": error if error is not None else task["error"]})
     _publish_system_event(conn, "task_progress", "worker", task_id, payload, now)
-    if task and task["kind"].startswith("drawcast:") and int(progress) >= 100:
+    if task and task["kind"] == "drawcast:render" and status == STATUS_COMPLETED:
         _publish_system_event(conn, "drawcast_render_completed", "worker", task_id, payload, now)
 
 
@@ -380,6 +368,7 @@ def set_progress(task_id: str, progress: int, message: str, worker_id: str | Non
     now = time.time()
     percent = max(0, min(100, int(progress)))
     with _write_tx() as conn:
+        previous = conn.execute("SELECT progress,current_step FROM background_tasks WHERE id=?", (task_id,)).fetchone()
         if worker_id:
             cur = conn.execute(
                 "UPDATE background_tasks SET progress=?,current_step=?,updated_at=?,heartbeat_at=? "
@@ -393,8 +382,8 @@ def set_progress(task_id: str, progress: int, message: str, worker_id: str | Non
             )
         if cur.rowcount == 0:
             return False
-        current = conn.execute("SELECT status FROM background_tasks WHERE id=?", (task_id,)).fetchone()
-        _insert_event(conn, task_id, percent, message, "info", now, current_step=message, status=current["status"] if current else None)
+        if previous is None or (previous["progress"], previous["current_step"]) != (percent, message):
+            _insert_event(conn, task_id, percent, message, "info", now, current_step=message)
     return True
 
 
