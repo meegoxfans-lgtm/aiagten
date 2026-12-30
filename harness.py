@@ -50,6 +50,7 @@ DIGEST_MIN_ITEMS = _env_int("HARNESS_DIGEST_MIN_ITEMS", 5, 1)
 DIGEST_WINDOW_SECONDS = _env_float("HARNESS_DIGEST_WINDOW_SECONDS", 300.0, 1.0)
 VALID_ACTIONS = ("tell_now", "follow_up", "digest", "silent", "ignore")
 SSE_HEARTBEAT_SECONDS = _env_int("HARNESS_SSE_HEARTBEAT_SECONDS", 15, 5)
+SSE_POLL_SECONDS = _env_float("HARNESS_SSE_POLL_SECONDS", 0.2, 0.05)
 _event_processing_lock: asyncio.Lock | None = None
 _urgent_wakeup: asyncio.Event | None = None
 _worker: asyncio.Task | None = None
@@ -688,7 +689,9 @@ def status() -> dict[str, Any]:
         return {"queued": queued, "dailyCalls": _daily_calls(conn), "dailyBudget": DAILY_CALL_BUDGET,
                 "windowSeconds": BATCH_WINDOW_SECONDS, "queueLimit": MAX_QUEUED_EVENTS, "modelConfigured": bool(os.getenv("DEEPSEEK_API_KEY")),
                 "digest": {"pending": digest_pending, "minItems": DIGEST_MIN_ITEMS, "windowSeconds": DIGEST_WINDOW_SECONDS},
-                "eventStream": {"path": "/api/events/stream", "durable": True, "retainedEvents": 2000},
+                "eventStream": {"path": "/api/events/stream", "durable": True, "retainedEvents": 2000,
+                                "latestSeq": task_queue.latest_event_seq(),
+                                "pollSeconds": SSE_POLL_SECONDS, "heartbeatSeconds": SSE_HEARTBEAT_SECONDS},
                 "stream": {"enabled": True, "heartbeatSeconds": SSE_HEARTBEAT_SECONDS},
                 "events": _dicts(recent), "runs": _dicts(runs), "items": _dicts(open_items),
                 "memories": _dicts(memories), "notifications": _dicts(notifications), "decisions": _dicts(decisions), "candidates": _dicts(candidates), "tasks": _dicts(tasks), "taskUpdates": _dicts(task_updates),
@@ -820,28 +823,51 @@ async def harness_stream(request: Request, after: str | None = Query(default=Non
     return await events_stream(request, after)
 
 
+def resolve_stream_cursor(after: str | None = None, last_event_id: str | None = None, *, latest: int = 0) -> int:
+    """解析 SSE 起点游标，仅推送 seq 严格大于该游标的事件。
+
+    优先级：显式 after 查询参数 > 标准 Last-Event-ID 请求头 > latest。
+    首次连接（无游标）从当前最新 seq 开始，避免重放历史提醒；断线重连携带游标可精确续传。
+    """
+    for raw in (after, last_event_id):
+        if raw is not None:
+            text = str(raw).strip()
+            if text.isdigit():
+                return int(text)
+    return max(0, int(latest))
+
+
 async def events_stream(request: Request, after: str | None = None) -> StreamingResponse:
+    """Outbox SSE：Web 进程每 SSE_POLL_SECONDS 增量读 SQLite system_events，并支持 Last-Event-ID 续传。"""
     queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=100)
     _stream_subscribers.add(queue)
+    last_event_id = request.headers.get("last-event-id")
     async def stream():
         last_heartbeat = time.monotonic()
         await asyncio.to_thread(task_queue.init_db)
-        recent = await asyncio.to_thread(task_queue.events_after, 0, 1)
-        cursor = max(0, int(recent[0]["seq"]) - 1) if after is None and recent else (int(after) if after and after.isdigit() else 0)
+        latest = await asyncio.to_thread(task_queue.latest_event_seq)
+        cursor = resolve_stream_cursor(after, last_event_id, latest=latest)
         try:
             yield ": connected\n\n"
             while True:
                 if await request.is_disconnected():
                     break
                 try:
-                    await asyncio.wait_for(queue.get(), timeout=1)
+                    await asyncio.wait_for(queue.get(), timeout=SSE_POLL_SECONDS)
                 except asyncio.TimeoutError:
                     pass
-                system_events = await asyncio.to_thread(task_queue.events_after, cursor, 200)
-                for stored_event in system_events:
-                    cursor = max(cursor, int(stored_event["seq"]))
-                    event = {"id": str(stored_event["seq"]), "kind": stored_event["kind"], "source": stored_event["source"], "entity_id": stored_event["entity_id"], "created_at": stored_event["created_at"], **stored_event.get("payload", {})}
-                    yield f"id: {event['id']}\ndata: {json.dumps(event, ensure_ascii=False)}\n\n"
+                drained = 0
+                while True:
+                    system_events = await asyncio.to_thread(task_queue.events_after, cursor, 200)
+                    if not system_events:
+                        break
+                    for stored_event in system_events:
+                        cursor = max(cursor, int(stored_event["seq"]))
+                        event = {"id": str(stored_event["seq"]), "kind": stored_event["kind"], "source": stored_event["source"], "entity_id": stored_event["entity_id"], "created_at": stored_event["created_at"], **stored_event.get("payload", {})}
+                        yield f"id: {event['id']}\ndata: {json.dumps(event, ensure_ascii=False)}\n\n"
+                    drained += 1
+                    if len(system_events) < 200 or drained >= 5:
+                        break
                 if time.monotonic() - last_heartbeat >= SSE_HEARTBEAT_SECONDS:
                     last_heartbeat = time.monotonic()
                     yield ": heartbeat\n\n"

@@ -175,6 +175,13 @@ def publish_system_event(kind: str, source: str, entity_id: str, payload: dict[s
         return _publish_system_event(conn, kind, source, entity_id, payload)
 
 
+def latest_event_seq() -> int:
+    """返回 system_events 当前最大自增游标；空表返回 0。"""
+    with _connect() as conn:
+        row = conn.execute("SELECT COALESCE(MAX(seq),0) AS seq FROM system_events").fetchone()
+    return int(row["seq"])
+
+
 def events_after(seq: int = 0, limit: int = 200) -> list[dict[str, Any]]:
     with _connect() as conn:
         rows = conn.execute("SELECT seq,event_id,kind,source,entity_id,payload_json,created_at FROM system_events WHERE seq>? ORDER BY seq LIMIT ?", (max(0, int(seq)), max(1, min(500, int(limit))))).fetchall()

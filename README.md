@@ -459,6 +459,15 @@ python worker.py --arq     # ARQ Worker 模式（TASK_BROKER=arq，需 Redis）
 
 若没有存活 Worker（例如关闭了自动拉起且未手动启动），drawcast 阶段任务会退回进程内执行以保持可用，但不再具备跨重启能力。日志写入 `data/task_worker.log`。相关配置见 `.env.example` 的 `TASK_BROKER`、`TASK_DB_PATH`、`TASK_HEARTBEAT_SECONDS`、`TASK_HEARTBEAT_TIMEOUT_SECONDS`、`TASK_POLL_SECONDS`、`TASK_WORKER_AUTOSTART`、`DRAWCAST_TASK_TIMEOUT`、`DRAWCAST_TASK_MAX_ATTEMPTS`。
 
+**跨进程实时事件推送（Outbox + SSE）**
+
+`app.py` 与独立 `worker.py` 内存隔离，因此不依赖 Redis / WebSocket 内存广播，而是用 SQLite WAL 游标事件表做 Outbox：
+
+- 写入方（`worker.py` 的任务进度 / 完成状态，以及 Harness 的 `tell_now` / `digest_ready` 等决策）统一落库 `system_events`（`seq INTEGER PRIMARY KEY AUTOINCREMENT`，WAL 模式，保留最近 2000 条）；
+- Web 进程 `GET /api/events/stream`（也挂在 `/api/harness/stream`）每 `HARNESS_SSE_POLL_SECONDS`（默认 0.2 秒）按 `seq` 游标增量读，以 SSE 推送；支持 `?after=<seq>` 与标准 `Last-Event-ID` 请求头断点续传，首次连接从 `/api/harness/status` 返回的 `eventStream.latestSeq` 开始，不重放历史提醒；
+- 浏览器 `EventSource` 监听后：`task_progress` 局部刷新进度条（不整页刷新），`tell_now` / `digest_ready` 弹出即时提醒 Toast；断线时临时降级为 3 秒轮询并指数退避重连，重连携带 `after` / `Last-Event-ID` 游标补回丢失事件，恢复后自动停止降级轮询；
+- 回归验证：`python test_event_stream.py`（含独立进程写入 → WAL → Web SSE 200ms 增量读的跨进程用例）。
+
 ## 项目结构
 
 ```
