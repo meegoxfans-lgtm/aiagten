@@ -64,7 +64,7 @@ class SensorTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temp:
             path = Path(temp)
             with (patch.object(harness, 'DB_PATH', str(path / 'harness.sqlite3')),
-                  patch.object(harness, '_SCHEMA_READY_PATH', None), patch.object(harness, '_signal_windows', {}),
+                  patch.object(harness, '_SCHEMA_READY_PATH', None),
                   patch.object(task_queue, 'DB_PATH', str(path / 'tasks.sqlite3')),
                   patch.dict(os.environ, {'HARNESS_USE_LLM': '0'})):
                 app = FastAPI()

@@ -10,7 +10,7 @@ import sqlite3
 import time
 import threading
 import uuid
-from contextlib import closing
+from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -43,6 +43,10 @@ def _env_float(name: str, default: float, minimum: float = 0.0) -> float:
 DB_PATH = os.getenv("HARNESS_DB_PATH", os.path.join(os.path.dirname(__file__), "data", "harness.sqlite3"))
 BATCH_WINDOW_SECONDS = _env_int("HARNESS_BATCH_WINDOW_SECONDS", 12, 2)
 DAILY_CALL_BUDGET = _env_int("HARNESS_DAILY_CALL_BUDGET", 20)
+SUMMARY_TIMEOUT_SECONDS = _env_float("HARNESS_SUMMARY_TIMEOUT_SECONDS", 8.0, 0.1)
+SUMMARY_MAX_EVENTS = 4
+SUMMARY_EVENT_CHARS = 360
+SUMMARY_OUTPUT_TOKENS = 160
 MAX_QUEUED_EVENTS = _env_int("HARNESS_MAX_QUEUED_EVENTS", 1000, 1)
 PROCESSING_TIMEOUT_SECONDS = _env_int("HARNESS_PROCESSING_TIMEOUT_SECONDS", 900, 60)
 WATCH_POLL_SECONDS = _env_float("HARNESS_WATCH_POLL_SECONDS", 2.0, 1.0)
@@ -55,7 +59,20 @@ SSE_POLL_SECONDS = _env_float("HARNESS_SSE_POLL_SECONDS", 0.2, 0.05)
 _event_processing_lock: asyncio.Lock | None = None
 _urgent_wakeup: asyncio.Event | None = None
 _worker: asyncio.Task | None = None
-_signal_windows: dict[tuple[str, str], list[float]] = {}
+_urgent_worker: asyncio.Task | None = None
+_foreground_chats = 0
+
+
+@contextmanager
+def foreground_chat():
+    """Prefer interactive turns over optional summaries in this web process."""
+    global _foreground_chats
+    _foreground_chats += 1
+    try:
+        yield
+    finally:
+        _foreground_chats -= 1
+
 _SCHEMA_READY_PATH: str | None = None
 _SCHEMA_LOCK = threading.Lock()
 
@@ -753,17 +770,16 @@ def _poll_watch_paths() -> int:
     return changed
 
 
-@router.post("/events")
-async def add_event(payload: EventInput) -> dict[str, Any]:
+def _queue_event(payload: EventInput, signal: SignalInput | None = None) -> dict[str, Any]:
     now = time.time()
     event_id = payload.event_id or str(uuid.uuid4())
     source = payload.source.strip()
     session_id = payload.session_id.strip()
     fp = _fingerprint(source, payload.content)
     urgent = _is_urgent_signal(payload.content.strip(), payload.priority)
-    with _connect() as conn:
+    with closing(_connect()) as conn, conn:
         conn.execute("BEGIN IMMEDIATE")
-        duplicate = conn.execute("SELECT id FROM harness_events WHERE fingerprint=? AND created_at>? AND status IN ('queued','processing','processed','ignored') ORDER BY created_at DESC LIMIT 1", (fp, now - 86400)).fetchone()
+        duplicate = conn.execute("SELECT id FROM harness_events WHERE fingerprint=? AND session_id=? AND created_at>? AND status IN ('queued','processing','processed','ignored') ORDER BY created_at DESC LIMIT 1", (fp, session_id, now - 86400)).fetchone()
         if duplicate:
             return {"accepted": False, "duplicate": True, "duplicateOf": duplicate["id"], "queued": conn.execute("SELECT COUNT(*) FROM harness_events WHERE status='queued'").fetchone()[0]}
         queued = conn.execute("SELECT COUNT(*) AS n FROM harness_events WHERE status='queued'").fetchone()["n"]
@@ -774,12 +790,28 @@ async def add_event(payload: EventInput) -> dict[str, Any]:
                          (event_id, source, session_id, payload.content.strip(), payload.priority, 1 if urgent else 0, fp, 'queued', now))
         except sqlite3.IntegrityError:
             return {"accepted": False, "duplicate": True, "duplicateOf": event_id}
-        count = conn.execute("SELECT COUNT(*) FROM harness_events WHERE status='queued'").fetchone()[0]
-    try:
-        await asyncio.to_thread(task_queue.publish_system_event, "event_received", "harness", event_id, {"event_id": event_id, "source": source, "session_id": session_id, "priority": payload.priority, "urgent": urgent, "content": payload.content.strip()[:1200]})
-    except Exception:
-        pass
-    return {"accepted": True, "eventId": event_id, "queued": count, "urgent": urgent, "readyAfterSeconds": 0 if urgent else BATCH_WINDOW_SECONDS}
+        if signal is not None:
+            conn.execute("INSERT INTO harness_signals(event_id,modality,event_type,payload_json,occurred_at,schema_version) VALUES(?,?,?,?,?,1)",
+                         (event_id, signal.modality, signal.event_type, json.dumps(signal.payload, ensure_ascii=False),
+                          signal.occurred_at if signal.occurred_at is not None else now))
+    return {"accepted": True, "eventId": event_id, "queued": queued + 1, "urgent": urgent, "readyAfterSeconds": 0 if urgent else BATCH_WINDOW_SECONDS}
+
+
+async def _accept_event(payload: EventInput, signal: SignalInput | None = None) -> dict[str, Any]:
+    event = await asyncio.to_thread(_queue_event, payload, signal)
+    if event.get("accepted"):
+        event_id = event["eventId"]
+        await _publish_stream("event_received", {"event_id": event_id, "source": payload.source.strip(),
+                              "session_id": payload.session_id.strip(), "priority": payload.priority,
+                              "urgent": event["urgent"], "content": payload.content.strip()[:1200]})
+        if event["urgent"] and _urgent_wakeup is not None:
+            _urgent_wakeup.set()
+    return event
+
+
+@router.post("/events")
+async def add_event(payload: EventInput) -> dict[str, Any]:
+    return await _accept_event(payload)
 
 
 @router.post("/signals")
@@ -790,29 +822,15 @@ async def add_signal(payload: SignalInput) -> dict[str, Any]:
         raise HTTPException(422, "硬件来源必须使用 audio、image 或 video 模态")
     if source.casefold() in {"device", "pa_device", "system_monitor", "os"} and modality != "system":
         raise HTTPException(422, "PA 运行设备来源必须使用 system 模态")
-    event_id = payload.event_id or str(uuid.uuid4())
-    now = time.time()
     content = f"[{modality}/{payload.event_type}] {payload.content.strip()}"
-    event = await add_event(EventInput(source=source, session_id=payload.session_id, content=content, priority=payload.priority, event_id=event_id))
+    event = await _accept_event(EventInput(source=source, session_id=payload.session_id, content=content,
+                                          priority=payload.priority, event_id=payload.event_id), payload)
     if not event.get("accepted"):
         return {**event, "signalStored": False}
-    urgent = bool(event.get("urgent"))
-    try:
-        with _connect() as conn:
-            conn.execute("INSERT INTO harness_signals(event_id,modality,event_type,payload_json,occurred_at,schema_version) VALUES(?,?,?,?,?,1)",
-                         (event_id, modality, payload.event_type, json.dumps(payload.payload, ensure_ascii=False), payload.occurred_at or now))
-    except Exception:
-        with _connect() as conn:
-            conn.execute("UPDATE harness_events SET status='failed',result=? WHERE id=?", ("signal metadata persistence failed", event_id))
-        raise
-    if urgent:
-        immediate = await process_events(event_ids=[event_id])
-        await _publish_stream("signal_processed", {"event_id": event_id, "urgent": True, "result": immediate})
-    else:
-        key = (source.casefold(), payload.session_id.strip())
-        _signal_windows.setdefault(key, []).append(now)
-        await _publish_stream("signal_received", {"event_id": event_id, "source": source, "session_id": payload.session_id.strip(), "urgent": False})
-    return {**event, "signalStored": True, "schemaVersion": 1, "urgent": urgent, "readyAfterSeconds": 0 if urgent else BATCH_WINDOW_SECONDS}
+    if not event["urgent"]:
+        await _publish_stream("signal_received", {"event_id": event["eventId"], "source": source,
+                                                   "session_id": payload.session_id.strip(), "urgent": False})
+    return {**event, "signalStored": True, "schemaVersion": 1}
 
 
 def ingest_feishu_dm(event_id: str, session_id: str, content: str, occurred_at: float) -> None:
@@ -1207,23 +1225,38 @@ def _use_summary_model(events: list[dict[str, Any]]) -> bool:
             and os.getenv("HARNESS_USE_LLM", "0") == "1" and bool(os.getenv("DEEPSEEK_API_KEY")))
 
 
+def _summarize_locally(events: list[dict[str, Any]], mode: str) -> tuple[str, int, str]:
+    distinct: list[str] = []
+    seen: set[str] = set()
+    for event in events:
+        content = event["content"].strip()
+        key = " ".join(content.casefold().split())
+        if key not in seen:
+            seen.add(key)
+            distinct.append(content)
+    text = f"本地处理：合并 {len(events)} 条事件。\n\n重点：\n" + "\n".join(f"- {s[:360]}" for s in distinct)
+    return text, 0, mode
+
+
+def _summary_input(events: list[dict[str, Any]]) -> str:
+    sampled = sorted(events, key=lambda event: -event['priority'])[:SUMMARY_MAX_EVENTS]
+    return json.dumps({"total_events": len(events), "sampled_events": [{
+        "event_id": e.get("id"), "source": e["source"], "session_id": e.get("session_id", ""),
+        "modality": e.get("modality") or "text", "event_type": e.get("event_type") or "message",
+        "occurred_at": e.get("occurred_at") if e.get("occurred_at") is not None else e.get("created_at"),
+        "priority": e["priority"], "content": e["content"][:SUMMARY_EVENT_CHARS],
+    } for e in sampled]}, ensure_ascii=False, separators=(",", ":"))
+
+
 async def _summarize(events: list[dict[str, Any]]) -> tuple[str, int, str]:
     if not _use_summary_model(events):
-        distinct: list[str] = []
-        seen: set[str] = set()
-        for event in events:
-            content = event["content"].strip()
-            key = " ".join(content.casefold().split())
-            if key not in seen:
-                seen.add(key)
-                distinct.append(content)
-        return f"演示处理：合并 {len(events)} 条事件。\n\n重点：\n" + "\n".join(f"- {s[:360]}" for s in distinct), 0, "mock"
-    text = "\n".join(f"[{e['source']} / priority {e['priority']}] {e['content']}" for e in events)
+        return _summarize_locally(events, "mock")
+    text = _summary_input(events)
     from deepseek import chat_completion
     response = await chat_completion(messages=[
-        {"role": "system", "content": "你是个人事项跟进助手。归纳事件事实、潜在待办和需要用户确认的信息。不得将推测写成事实，不要擅自添加日期。"},
+        {"role": "system", "content": "用三条以内简述样本的事实和待办。未提供的信息不要推测；样本未覆盖全部事件时，不要声称完整。"},
         {"role": "user", "content": text},
-    ], tools=[], temperature=0.1, max_tokens=1200)
+    ], tools=[], temperature=0.1, max_tokens=SUMMARY_OUTPUT_TOKENS)
     usage = getattr(response, "usage", None)
     tokens = int(getattr(usage, "total_tokens", 0) or 0) if usage else 0
     return response.choices[0].message.content or "模型未返回内容。", 1, f"llm:{tokens} tokens"
@@ -1336,9 +1369,9 @@ async def _learn_feedback_with_model(outputs: list[dict[str, Any]], now: float) 
     return {"specific": next_specific[:20], "clues": valid_clues[:20], "change_note": str(data.get("change_note", ""))[:2000]}
 
 
-async def _process_events_unlocked(force: bool = False, event_ids: list[str] | None = None) -> dict[str, Any]:
+def _claim_event_batch(force: bool, event_ids: list[str] | None, urgency: int | None) -> tuple[list[dict[str, Any]], str | None]:
     now = time.time()
-    with _connect() as conn:
+    with closing(_connect()) as conn, conn:
         conn.execute("BEGIN IMMEDIATE")
         if event_ids:
             placeholders = ",".join("?" for _ in event_ids)
@@ -1346,8 +1379,8 @@ async def _process_events_unlocked(force: bool = False, event_ids: list[str] | N
         else:
             # 紧急事件（urgent=1）不受等待窗口约束，下一轮立即抢占处理。
             candidates = conn.execute(
-                "SELECT * FROM harness_events WHERE status='queued' AND (urgent=1 OR ? OR created_at<=?) ORDER BY urgent DESC, priority DESC, created_at ASC LIMIT ?",
-                (1 if force else 0, now - BATCH_WINDOW_SECONDS, MAX_BATCH_EVENTS),
+                "SELECT * FROM harness_events WHERE status='queued' AND (? IS NULL OR urgent=?) AND (urgent=1 OR ? OR created_at<=?) ORDER BY urgent DESC, priority DESC, created_at ASC LIMIT ?",
+                (urgency, urgency, 1 if force else 0, now - BATCH_WINDOW_SECONDS, MAX_BATCH_EVENTS),
             ).fetchall()
         if not event_ids and candidates:
             urgent_rows = [row for row in candidates if row["urgent"]]
@@ -1358,30 +1391,107 @@ async def _process_events_unlocked(force: bool = False, event_ids: list[str] | N
                 first_source, first_session = candidates[0]["source"], candidates[0]["session_id"]
                 candidates = [row for row in candidates if row["source"] == first_source and row["session_id"] == first_session]
         if not candidates:
-            return {"processed": False, "reason": "no_ready_events"}
+            return [], None
         rows = _dicts(candidates)
-        calls_used = _daily_calls(conn)
-        will_call_model = _use_summary_model(rows)
-        if will_call_model and calls_used >= DAILY_CALL_BUDGET:
-            return {"processed": False, "reason": "daily_model_budget_exhausted", "dailyCalls": calls_used, "dailyBudget": DAILY_CALL_BUDGET}
-        ids = [r["id"] for r in rows]
+        ids = [row["id"] for row in rows]
         placeholders = ",".join("?" for _ in ids)
+        signal_meta = {signal["event_id"]: dict(signal) for signal in conn.execute(
+            f"SELECT event_id,modality,event_type,occurred_at FROM harness_signals WHERE event_id IN ({placeholders})", ids)}
+        # Freeze routing once per batch. Ignored and silent content never enters a model prompt.
+        for event in rows:
+            event.update(signal_meta.get(event["id"], {}))
+            event["decision"] = _decide_event(conn, event)
+            event["claim_time"] = now
+        local_mode = None
+        if any(event["urgent"] or event["decision"]["action"] == "tell_now" for event in rows):
+            local_mode = "local:urgent"
+        elif _use_summary_model(rows) and _daily_calls(conn) >= DAILY_CALL_BUDGET:
+            local_mode = "local:budget"
+        elif not _use_summary_model(rows):
+            local_mode = "mock"
         conn.execute(f"UPDATE harness_events SET status='processing',processing_at=? WHERE id IN ({placeholders}) AND status='queued'", (now, *ids))
+        return rows, local_mode
+
+
+def _release_event_batch(rows: list[dict[str, Any]]) -> None:
+    with closing(_connect()) as conn, conn:
+        conn.executemany("UPDATE harness_events SET status='queued',processing_at=NULL WHERE id=? AND status='processing' AND processing_at=?",
+                         [(row["id"], row["claim_time"]) for row in rows])
+
+
+async def _process_events_unlocked(force: bool = False, event_ids: list[str] | None = None, *, urgency: int | None = None) -> dict[str, Any]:
+    claim = asyncio.create_task(asyncio.to_thread(_claim_event_batch, force, event_ids, urgency))
     try:
-        result, calls, mode = await _summarize(rows)
-        status_value = "processed"
-    except Exception as exc:
-        result, calls, mode = f"处理失败：{type(exc).__name__}: {exc}", 0, "error"
-        status_value = "failed"
+        rows, local_mode = await asyncio.shield(claim)
+    except asyncio.CancelledError:
+        rows, _ = await claim
+        await asyncio.to_thread(_release_event_batch, rows)
+        raise
+    if not rows:
+        return {"processed": False, "reason": "no_ready_events"}
+    summary_rows = [row for row in rows if row["decision"]["action"] not in {"ignore", "silent"}]
+    try:
+        if not summary_rows:
+            result, calls, mode = "", 0, "local:rules"
+        elif local_mode:
+            result, calls, mode = _summarize_locally(summary_rows, local_mode)
+        elif _foreground_chats:
+            result, calls, mode = _summarize_locally(summary_rows, "local:chat_busy")
+        else:
+            # Bound how long a normal PA summary can contend with Chat for the shared model gate.
+            result, calls, mode = await asyncio.wait_for(_summarize(summary_rows), SUMMARY_TIMEOUT_SECONDS)
+    except asyncio.TimeoutError:
+        # Conservatively charge an attempt: the provider may have received the request.
+        result, _, mode = _summarize_locally(summary_rows, "local:model_timeout")
+        calls = 1
+    except asyncio.CancelledError:
+        await asyncio.to_thread(_release_event_batch, rows)
+        raise
+    except Exception:
+        result, _, mode = _summarize_locally(summary_rows, "local:model_error")
+        calls = 1
+    finish = asyncio.create_task(_finish_and_publish_batch(rows, result, calls, mode))
+    try:
+        return await asyncio.shield(finish)
+    except asyncio.CancelledError:
+        await finish
+        raise
+
+
+async def _finish_and_publish_batch(rows: list[dict[str, Any]], result: str, calls: int, mode: str) -> dict[str, Any]:
+    outcome, candidate_notifications = await asyncio.to_thread(_finish_event_batch, rows, result, calls, mode)
+    if not outcome["processed"]:
+        return outcome
+    decisions, run_id = outcome["decisions"], outcome["runId"]
+    for notification in candidate_notifications:
+        await _publish_stream("candidates_ready", notification)
+    await _publish_stream("batch_processed", {"run_id": run_id, "event_ids": [r["id"] for r in rows], "outcome": outcome})
+    for decision in decisions:
+        if decision["action"] == "tell_now":
+            await _publish_stream("tell_now", {"event_id": decision["eventId"], "decision": decision})
+    if any(decision["action"] == "digest" for decision in decisions):
+        outcome["digest"] = await flush_digest()
+    return outcome
+
+
+def _finish_event_batch(rows: list[dict[str, Any]], result: str, calls: int, mode: str):
+    ids = [r["id"] for r in rows]
+    placeholders = ",".join("?" for _ in ids)
+    status_value = "processed"
     finished, run_id = time.time(), str(uuid.uuid4())
     highest, input_chars = max(r["priority"] for r in rows), sum(len(r["content"]) for r in rows)
     decisions: list[dict[str, Any]] = []
     candidate_notifications: list[dict[str, Any]] = []
-    with _connect() as conn:
+    with closing(_connect()) as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
+        owned = conn.execute(f"SELECT COUNT(*) FROM harness_events WHERE id IN ({placeholders}) AND status='processing' AND processing_at=?",
+                             (*ids, rows[0]["claim_time"])).fetchone()[0]
+        if owned != len(rows):
+            return {"processed": False, "reason": "batch_claim_lost"}, []
         conn.execute("INSERT INTO harness_runs VALUES(?,?,?,?,?,?,?,?,?)", (run_id,json.dumps([r["id"] for r in rows],ensure_ascii=False),len(rows),highest,status_value,result,calls,input_chars,finished))
         conn.execute(f"UPDATE harness_events SET status=?,processed_at=?,result=?,call_mode=? WHERE id IN ({placeholders})", (status_value,finished,result,mode,*[r["id"] for r in rows]))
         for event in rows:
-            decision = _decide_event(conn, event)
+            decision = event["decision"]
             decisions.append({"eventId": event["id"], **decision})
             action = decision["action"]
             if action == "ignore":
@@ -1412,21 +1522,21 @@ async def _process_events_unlocked(force: bool = False, event_ids: list[str] | N
                 conn.execute("INSERT INTO followup_items(id,title,details,due_at,priority,status,memory_id,source_event_id,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
                              (item_id, "跟进：" + event["content"][:120], decision["reason"], finished + 86400, event["priority"], "open", decision["memory_ids"][0] if decision["memory_ids"] else None, event["id"], finished, finished))
     outcome = {"processed": True, "runId": run_id, "eventCount": len(rows), "priority": highest, "modelCalls": calls, "mode": mode, "decisions": decisions}
-    for notification in candidate_notifications:
-        await _publish_stream("candidates_ready", notification)
-    await _publish_stream("batch_processed", {"run_id": run_id, "event_ids": [r["id"] for r in rows], "outcome": outcome})
-    for decision in decisions:
-        if decision["action"] == "tell_now":
-            await _publish_stream("tell_now", {"event_id": decision["eventId"], "decision": decision})
-    if any(decision["action"] == "digest" for decision in decisions):
-        outcome["digest"] = await flush_digest()
-    return outcome
+    return outcome, candidate_notifications
 
 
 async def flush_digest(now: float | None = None, force: bool = False) -> dict[str, Any]:
     """把汇总池中的非紧急事件按数量或时间阈值打包成一条简报推送。"""
+    result = await asyncio.to_thread(_flush_digest_store, now, force)
+    if result["flushed"]:
+        await _publish_stream("digest_ready", {"digest_id": result["digestId"], "count": result["count"], "content": result["content"]})
+    return result
+
+
+def _flush_digest_store(now: float | None, force: bool) -> dict[str, Any]:
     current = now or time.time()
-    with _connect() as conn:
+    with closing(_connect()) as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
         rows = conn.execute("SELECT * FROM harness_digest_pool WHERE flushed_at IS NULL ORDER BY created_at ASC LIMIT 100").fetchall()
         if not rows:
             return {"flushed": False, "pending": 0}
@@ -1449,7 +1559,6 @@ async def flush_digest(now: float | None = None, force: bool = False) -> dict[st
         ids = [row["id"] for row in rows]
         placeholders = ",".join("?" for _ in ids)
         conn.execute(f"UPDATE harness_digest_pool SET flushed_at=?,digest_id=? WHERE id IN ({placeholders})", (current, digest_id, *ids))
-    await _publish_stream("digest_ready", {"digest_id": digest_id, "count": len(rows), "content": content})
     return {"flushed": True, "digestId": digest_id, "count": len(rows), "content": content}
 
 
@@ -1465,25 +1574,47 @@ async def process_events(force: bool = False, event_ids: list[str] | None = None
             _urgent_wakeup.set()
         return {"processed": False, "reason": "processing_in_progress", "queuedUrgent": bool(event_ids)}
     async with _event_processing_lock:
-        return await _process_events_unlocked(force, event_ids)
+        urgent_lane_active = _urgent_worker is not None and not _urgent_worker.done()
+        return await _process_events_unlocked(force, event_ids, urgency=0 if urgent_lane_active and not event_ids else None)
+
+
+async def _urgent_worker_loop(wakeup: asyncio.Event) -> None:
+    # This lane never takes the regular batch lock or calls an external model.
+    while True:
+        wakeup.clear()
+        try:
+            if (await _process_events_unlocked(urgency=1))["processed"]:
+                continue
+        except Exception:
+            import logging
+            logging.getLogger(__name__).exception("Unable to process urgent Harness events")
+        try:
+            # Poll as a fallback for events inserted by a different process.
+            await asyncio.wait_for(wakeup.wait(), timeout=1.0)
+        except asyncio.TimeoutError:
+            pass
+
+
+def _worker_maintenance():
+    with closing(_connect()) as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
+        reminders = _send_due_reminders(conn)
+        pending = conn.execute("SELECT COUNT(*) FROM harness_proactive_outputs WHERE reviewed_at IS NOT NULL").fetchone()[0]
+        latest = conn.execute("SELECT created_at FROM harness_learning_runs ORDER BY created_at DESC LIMIT 1").fetchone()
+        return reminders, pending, latest
 
 
 async def _worker_loop() -> None:
-    global _urgent_wakeup
-    if _urgent_wakeup is None:
-        _urgent_wakeup = asyncio.Event()
     last_watch_poll = 0.0
     while True:
+        processed = {}
         try:
             now = time.monotonic()
             if now - last_watch_poll >= WATCH_POLL_SECONDS:
                 await asyncio.to_thread(_poll_watch_paths)
                 last_watch_poll = now
             processed = await process_events()
-            with _connect() as conn:
-                reminders = _send_due_reminders(conn)
-                pending_feedback = conn.execute("SELECT COUNT(*) FROM harness_proactive_outputs WHERE reviewed_at IS NOT NULL").fetchone()[0]
-                latest_learning = conn.execute("SELECT created_at FROM harness_learning_runs ORDER BY created_at DESC LIMIT 1").fetchone()
+            reminders, pending_feedback, latest_learning = await asyncio.to_thread(_worker_maintenance)
             digest = await flush_digest()
             if processed.get("processed") or reminders or digest.get("flushed"):
                 await _publish_stream("worker_progress", {"processed": processed, "reminders": reminders, "digest": digest})
@@ -1493,11 +1624,7 @@ async def _worker_loop() -> None:
             raise
         except Exception:
             pass
-        try:
-            await asyncio.wait_for(_urgent_wakeup.wait(), timeout=1.0)
-            _urgent_wakeup.clear()
-        except asyncio.TimeoutError:
-            pass
+        await asyncio.sleep(0 if processed.get("processed") else 1.0)
 
 
 @router.post("/notifications/{notification_id}/read")
@@ -1526,17 +1653,18 @@ async def flush_digest_now(force: bool = True) -> dict[str, Any]:
 
 
 async def start_worker() -> None:
-    global _worker
+    global _worker, _urgent_worker, _urgent_wakeup
+    if _urgent_worker is None or _urgent_worker.done():
+        _urgent_wakeup = asyncio.Event()
+        _urgent_worker = asyncio.create_task(_urgent_worker_loop(_urgent_wakeup))
     if _worker is None or _worker.done():
         _worker = asyncio.create_task(_worker_loop())
 
 
 async def stop_worker() -> None:
-    global _worker
-    if _worker and not _worker.done():
-        _worker.cancel()
-        try:
-            await _worker
-        except asyncio.CancelledError:
-            pass
-    _worker = None
+    global _worker, _urgent_worker, _urgent_wakeup, _event_processing_lock
+    workers = [worker for worker in (_worker, _urgent_worker) if worker is not None]
+    for worker in workers:
+        worker.cancel()
+    await asyncio.gather(*workers, return_exceptions=True)
+    _worker = _urgent_worker = _urgent_wakeup = _event_processing_lock = None

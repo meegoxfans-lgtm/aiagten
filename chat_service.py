@@ -170,7 +170,10 @@ class ChatService:
         async def on_start(writer: StreamWriter) -> None:
             # 用 TextCollectingWriter 包装，收集最终文本
             collector = TextCollectingWriter(writer)
-            await orchestrate_chat(session, collector, agent_context)
+            from harness import foreground_chat
+
+            with foreground_chat():
+                await orchestrate_chat(session, collector, agent_context)
 
             # ── 回合完成后写入 ThreadState ──
             # 只在无流级错误时写入 (cancelled/failed 不写)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from typing import Any
 
@@ -33,7 +34,7 @@ async def harness_rule(args: dict[str, Any], context: dict[str, Any]) -> dict[st
         return {"error": "缺少触发关键词，请补充 keywords", "needsReview": True, "action": action, "instruction": instruction}
     if args.get("dry_run"):
         return {"ok": True, "dryRun": True, "needsReview": True, "instruction": instruction, "action": action, "keywords": keywords, "sources": sources}
-    result = harness.create_rule_record(instruction, action, keywords, sources)
+    result = await asyncio.to_thread(harness.create_rule_record, instruction, action, keywords, sources)
     result["effective"] = "immediate"
     return result
 
@@ -45,7 +46,7 @@ async def harness_focus(args: dict[str, Any], context: dict[str, Any]) -> dict[s
     topic = str(args.get("topic") or "").strip()
     if not topic:
         return {"error": "topic 不能为空，请给出需要重点关注的主题"}
-    result = harness.set_focus(topic, str(args.get("note") or "").strip())
+    result = await asyncio.to_thread(harness.set_focus, topic, str(args.get("note") or "").strip())
     result["effective"] = "immediate"
     return result
 

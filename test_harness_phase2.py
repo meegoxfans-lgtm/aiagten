@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import sys
 import tempfile
 import time
+from contextlib import closing
+from unittest.mock import patch
 
 _TMP = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
 os.environ["HARNESS_DB_PATH"] = os.path.join(_TMP.name, "harness.sqlite3")
@@ -180,8 +183,157 @@ def main() -> int:
     executed = run(tools.tool_registry.execute("harness_rule", {"instruction": "以后这类通知先攒着汇总"}, {}))
     expect("注册表 execute 链路可写入 digest 规则", '"action": "digest"' in executed, executed[:160])
 
+    clear()
+    print("9. 普通模型等待期间：高频信号、紧急提醒与 Chat 工具并行")
+    run(check_concurrent_ingress(expect))
+    clear()
+    print("10. 模型额度、超时与过滤")
+    run(check_model_fallback(expect))
+    clear()
+    run(check_atomic_ingress(expect))
+    clear()
+    run(check_chat_priority(expect))
+
     print(f"\n结果: {passed}/{total} 通过")
     return 0 if passed == total else 1
+
+
+async def check_concurrent_ingress(expect) -> None:
+    started, release, stream_alert = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    harness._event_processing_lock = None
+    blocked_id = "phase2-blocked"
+    alerted = []
+    original_publish = harness._publish_stream
+
+    async def stalled_model(rows):
+        started.set()
+        await release.wait()
+        return "normal summary", 1, "llm:test"
+
+    async def observe_publish(kind, data):
+        await original_publish(kind, data)
+        if kind == "tell_now":
+            alerted.append(data["event_id"])
+            stream_alert.set()
+
+    async def flood():
+        for index in range(60):
+            await harness.add_signal(harness.SignalInput(source="mail", modality="text", event_type="report",
+                                                         content=f"普通事件流片段 {index}"))
+
+    def event_state(event_id):
+        with closing(harness._connect()) as conn:
+            row = conn.execute("SELECT status FROM harness_events WHERE id=?", (event_id,)).fetchone()
+            return row["status"] if row else None
+
+    with (patch.object(harness, "_use_summary_model", return_value=True),
+          patch.object(harness, "_summarize", stalled_model),
+          patch.object(harness, "SUMMARY_TIMEOUT_SECONDS", 30),
+          patch.object(harness, "_publish_stream", observe_publish)):
+        await harness.add_event(harness.EventInput(source="mail", content="需要普通模型归纳", event_id=blocked_id))
+        # Age just the first event, keeping subsequently arriving normal signals in the batch window.
+        with closing(harness._connect()) as conn, conn:
+            conn.execute("UPDATE harness_events SET created_at=? WHERE id=?", (time.time() - harness.BATCH_WINDOW_SECONDS - 1, blocked_id))
+        await harness.start_worker()
+        producer = None
+        try:
+            await asyncio.wait_for(started.wait(), 3)
+            producer = asyncio.create_task(flood())
+            result = await asyncio.wait_for(tools.tool_registry.execute("harness_rule", {
+                "instruction": "过滤流量测试广告", "action": "ignore", "keywords": ["流量测试广告"],
+            }, {}), 3)
+            expect("模型仍未完成时，Chat 工具可以确认规则", '"effective": "immediate"' in result and not release.is_set())
+            ads = await harness.add_signal(harness.SignalInput(source="mail", modality="text", priority=3,
+                                                               content="流量测试广告"))
+            start = time.perf_counter()
+            alert = await harness.add_signal(harness.SignalInput(source="camera", modality="image", priority=3,
+                                  event_type="frame_summary", content="紧急：仓库门口有人等待", occurred_at=0))
+            await asyncio.wait_for(stream_alert.wait(), 3)
+            elapsed_ms = (time.perf_counter() - start) * 1000
+            await asyncio.wait_for(producer, 5)
+            expect("60 条普通信号并发流入时，紧急提醒先于普通模型完成", alerted == [alert["eventId"]]
+                   and event_state(blocked_id) == "processing", f"入队至 SSE 发布 {elapsed_ms:.1f} ms（离线）")
+            expect("新规则立即过滤后续紧急广告", event_state(ads["eventId"]) == "ignored")
+            with closing(harness._connect()) as conn:
+                stored = conn.execute("SELECT modality,occurred_at FROM harness_signals WHERE event_id=?", (alert["eventId"],)).fetchone()
+                expect("紧急事件与模态元数据均已持久化", alert["signalStored"] and tuple(stored) == ("image", 0))
+                expect("60 条普通信号均已入队", conn.execute("SELECT COUNT(*) FROM harness_events WHERE status='queued'").fetchone()[0] == 60)
+        finally:
+            if producer and not producer.done():
+                producer.cancel()
+                await asyncio.gather(producer, return_exceptions=True)
+            await harness.stop_worker()
+        expect("关闭时取消在途模型并把普通批次放回队列", event_state(blocked_id) == "queued")
+
+
+async def check_model_fallback(expect) -> None:
+    model_inputs = []
+
+    async def timeout(rows):
+        model_inputs.extend(rows)
+        await asyncio.Event().wait()
+
+    await harness_control.harness_rule({"instruction": "过滤广告流量", "action": "ignore", "keywords": ["广告流量"]}, {})
+    normal = await harness.add_signal(harness.SignalInput(source="mail", modality="text", event_type="report", content="项目测试周报"))
+    await harness.add_signal(harness.SignalInput(source="mail", modality="text", content="广告流量"))
+    with (patch.object(harness, "_use_summary_model", return_value=True),
+          patch.object(harness, "_summarize", timeout), patch.object(harness, "DAILY_CALL_BUDGET", 1),
+          patch.object(harness, "SUMMARY_TIMEOUT_SECONDS", 0.03)):
+        initial = await harness.process_events(force=True)
+        expect("模型超时后转本地，仍完成事件处理", initial["processed"] and initial["mode"] == "local:model_timeout" and initial["modelCalls"] == 1)
+        expect("模型只收到未过滤的增量事件及结构化元数据", len(model_inputs) == 1 and model_inputs[0]["id"] == normal["eventId"]
+               and model_inputs[0]["event_type"] == "report" and model_inputs[0]["modality"] == "text")
+        await harness.add_event(harness.EventInput(source="mail", content="请在下周截止前提交测试记录"))
+        fallback = await harness.process_events(force=True)
+        expect("额度耗尽仍完成跟进路由，不二次调用模型", fallback["mode"] == "local:budget" and fallback["modelCalls"] == 0
+               and fallback["decisions"][0]["action"] == "follow_up" and len(model_inputs) == 1)
+
+
+async def check_atomic_ingress(expect) -> None:
+    signal = harness.SignalInput(source="mail", modality="text", event_id="bad-metadata", content="信号存储失败回滚")
+    with patch.object(harness.json, "dumps", side_effect=ValueError("metadata failed")):
+        try:
+            await harness.add_signal(signal)
+        except ValueError:
+            pass
+        else:
+            expect("元数据写入失败应显式报错", False)
+    with closing(harness._connect()) as conn:
+        expect("元数据失败时事件也不入队", count(conn, "harness_events") == 0 and count(conn, "harness_signals") == 0)
+    accepted = []
+    for session in ("a", "b", "a"):
+        accepted.append((await harness.add_signal(harness.SignalInput(source="mail", modality="text",
+                                                                     content="相同信号", session_id=session)))["accepted"])
+    expect("去重仅在同来源同会话生效", accepted == [True, True, False])
+
+
+async def check_chat_priority(expect) -> None:
+    calls = []
+
+    async def model(rows):
+        calls.extend(rows)
+        return "summary", 1, "llm:test"
+
+    with (patch.object(harness, "_use_summary_model", return_value=True),
+          patch.object(harness, "_summarize", model)):
+        with harness.foreground_chat(), harness.foreground_chat():
+            await harness.add_event(harness.EventInput(source="mail", content="并发时的普通测试周报"))
+            busy = await harness.process_events(force=True)
+        await harness.add_event(harness.EventInput(source="mail", content="空闲后的普通测试周报"))
+        idle = await harness.process_events(force=True)
+        expect("Chat 活跃时普通摘要让行，结束后恢复模型处理", busy["mode"] == "local:chat_busy"
+               and busy["modelCalls"] == 0 and idle["modelCalls"] == 1 and len(calls) == 1)
+    try:
+        with harness.foreground_chat():
+            raise RuntimeError("test cleanup")
+    except RuntimeError:
+        pass
+    expect("Chat 异常退出不遗留活跃标记", harness._foreground_chats == 0)
+    sample = json.loads(harness._summary_input([{"source": "mail", "id": str(i), "priority": i,
+                                                "content": "x" * 500} for i in range(10)]))
+    expect("模型输入按优先级采样并截断，明示原始事件数", sample["total_events"] == 10
+           and [e["event_id"] for e in sample["sampled_events"]] == ["9", "8", "7", "6"]
+           and all(len(e["content"]) == harness.SUMMARY_EVENT_CHARS for e in sample["sampled_events"]))
 
 
 def _raises(fn) -> bool:
