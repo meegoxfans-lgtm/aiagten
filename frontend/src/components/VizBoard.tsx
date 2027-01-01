@@ -3,6 +3,7 @@ import {
   buildVisible, layoutNodes, validateViz, vizColor,
   type VizScript, type LaidNode, type VizEdge,
 } from '../lib/vizScript'
+import { drawSketchIcon } from './vizSketchIcons'
 
 interface Props {
   script: VizScript
@@ -232,7 +233,8 @@ const VizBoard: React.FC<Props> = ({ script, autoPlay = false }) => {
         g = document.createElementNS(SVG_NS, 'g')
         g.setAttribute('class', 'viz-node')
         // 几何按普通尺寸绘制，高亮放大交给 CSS transform（弹簧缓动）
-        const usePf = pfReady && n.type !== 'text'
+        // icon 节点无外框，只画线稿物件；pf 笔锋只用于带框几何
+        const usePf = pfReady && n.type !== 'text' && n.type !== 'icon'
         const common: any = {
           stroke: usePf ? 'transparent' : stroke,
           strokeWidth: 2,
@@ -244,30 +246,50 @@ const VizBoard: React.FC<Props> = ({ script, autoPlay = false }) => {
           fillWeight: 0.7,        // 斜线更细更淡
           seed: hashSeed(n.id),
         }
-        let shape: SVGElement
-        if (rc) {
-          if (n.type === 'ellipse') shape = rc.ellipse(n.cx, n.cy, n.w, n.h, common)
-          else if (n.type === 'diamond') shape = rc.polygon([[n.cx, n.y], [n.x + n.w, n.cy], [n.cx, n.y + n.h], [n.x, n.cy]], common)
-          else if (n.type === 'text') shape = rc.linearPath([[n.x + 8, n.cy], [n.x + n.w - 8, n.cy]], { ...common, strokeWidth: 1, roughness: 0.6 })
-          else shape = rc.rectangle(n.x, n.y, n.w, n.h, common)
-        } else {
-          shape = plainNode(n, stroke, fill)
-        }
-        shape.classList.add('viz-node-shape')
-        g.appendChild(shape)
 
-        // perfect-freehand 笔锋描边（闭合轮廓，笔迹首尾自然收笔）
-        if (usePf) {
-          const outline = nodeOutlinePoints(n)
-          if (outline) {
-            const pf = pfStroke(outline, stroke, true, 4.2)
-            if (pf) g.appendChild(pf)
+        if (n.type === 'icon') {
+          // 纯手绘线稿小物件：无外框，36px 线稿居中，下方渲染短标签
+          const sk = drawSketchIcon(rc, n.icon || '', n.cx - 18, n.cy - 22, 36, stroke)
+          if (sk) g.appendChild(sk)
+        } else {
+          let shape: SVGElement
+          if (rc) {
+            if (n.type === 'ellipse') shape = rc.ellipse(n.cx, n.cy, n.w, n.h, common)
+            else if (n.type === 'diamond') shape = rc.polygon([[n.cx, n.y], [n.x + n.w, n.cy], [n.cx, n.y + n.h], [n.x, n.cy]], common)
+            else if (n.type === 'text') shape = rc.linearPath([[n.x + 8, n.cy], [n.x + n.w - 8, n.cy]], { ...common, strokeWidth: 1, roughness: 0.6 })
+            else shape = rc.rectangle(n.x, n.y, n.w, n.h, common)
+          } else {
+            shape = plainNode(n, stroke, fill)
+          }
+          shape.classList.add('viz-node-shape')
+          g.appendChild(shape)
+
+          // perfect-freehand 笔锋描边（闭合轮廓，笔迹首尾自然收笔）
+          if (usePf) {
+            const outline = nodeOutlinePoints(n)
+            if (outline) {
+              const pf = pfStroke(outline, stroke, true, 4.2)
+              if (pf) g.appendChild(pf)
+            }
+          }
+
+          // 带 icon 的实体卡片：左侧 22px 手绘线稿小图标，文字略微右移
+          if (n.icon && rc) {
+            const sk = drawSketchIcon(rc, n.icon, n.x + 10, n.cy - 11, 22, stroke)
+            if (sk) g.appendChild(sk)
           }
         }
 
         const t = document.createElementNS(SVG_NS, 'text')
-        t.setAttribute('x', String(n.cx))
-        t.setAttribute('y', String(n.cy + (n.type === 'text' ? -8 : 6)))
+        // icon 节点标签在线稿下方；带图标卡片的标签右移给线稿让位
+        const labelX = n.type === 'icon'
+          ? n.cx
+          : (n.icon ? n.cx + 12 : n.cx)
+        const labelY = n.type === 'icon'
+          ? n.cy + 30
+          : (n.type === 'text' ? n.cy - 8 : n.cy + 6)
+        t.setAttribute('x', String(labelX))
+        t.setAttribute('y', String(labelY))
         t.setAttribute('text-anchor', 'middle')
         t.setAttribute('class', 'viz-node-label')
         t.textContent = n.label

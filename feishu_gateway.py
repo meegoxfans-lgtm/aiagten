@@ -401,7 +401,7 @@ class GatewayLoops:
             try:
                 worked = work()
             except Exception as exc:
-                LOG.warning("%s暂不可用（%s）", name, type(exc).__name__)
+                LOG.warning("%s暂不可用（%s：%s）", name, type(exc).__name__, exc)
                 worked = False
             if worked:
                 self.stop.wait(pace)

@@ -156,10 +156,29 @@ def database_path() -> str:
 
 @contextmanager
 def _write_tx() -> Iterator[sqlite3.Connection]:
-    """BEGIN IMMEDIATE 写事务：跨进程串行化领取/状态流转，避免重复执行。"""
-    conn = _connect()
+    """BEGIN IMMEDIATE 写事务：跨进程串行化领取/状态流转，避免重复执行。
+
+    Windows 多进程 WAL 并发下，BEGIN IMMEDIATE 偶发把锁竞争报成
+    "attempt to write a readonly database"；重建连接并短退避重试即可自愈。
+    """
+    conn: sqlite3.Connection | None = None
+    last_exc: Exception | None = None
+    for attempt in range(4):
+        candidate = _connect()
+        try:
+            candidate.execute("BEGIN IMMEDIATE")
+            conn = candidate
+            break
+        except sqlite3.OperationalError as exc:
+            last_exc = exc
+            candidate.close()
+            message = str(exc).lower()
+            if "readonly" not in message and "locked" not in message:
+                raise
+            time.sleep(0.05 * (2 ** attempt))
+    if conn is None:
+        raise last_exc  # type: ignore[misc]
     try:
-        conn.execute("BEGIN IMMEDIATE")
         try:
             yield conn
         except BaseException:

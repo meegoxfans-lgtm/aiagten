@@ -2,13 +2,24 @@
 // 思路借鉴 drawcast：AI 只写「说什么 + 画什么」的小脚本，渲染器负责布局和手绘。
 // 关键简化：用网格坐标 col/row 代替像素，AI 不会画歪，前端自动布局。
 
-export type VizNodeType = 'box' | 'ellipse' | 'diamond' | 'text'
+export type VizNodeType = 'box' | 'ellipse' | 'diamond' | 'text' | 'icon'
+
 export type VizKind = 'flow' | 'timeline' | 'compare' | 'chart' | 'tree' | string
+
+/** 内置手绘线稿图标词库（与 viz_prompt.py 指令保持一致，前端按名查路径绘制） */
+export const SKETCH_ICON_NAMES = [
+  'user', 'bot', 'brain', 'bulb',
+  'laptop', 'phone', 'mic', 'camera', 'glasses',
+  'server', 'db', 'cloud', 'queue', 'doc',
+  'shield', 'lock', 'key', 'gear', 'search', 'rocket', 'warning', 'check',
+] as const
 
 export interface VizNode {
   id: string
   label: string
   type?: VizNodeType
+  /** 预设手绘线稿图标名（仅 SKETCH_ICON_NAMES 内） */
+  icon?: string
   col?: number
   row?: number
   color?: string
@@ -92,6 +103,12 @@ export function validateViz(value: unknown): VizValidation {
       if (!n.id || typeof n.id !== 'string') return { ok: false, error: `第 ${i + 1} 步节点缺少 id` }
       if (known.has(n.id)) return { ok: false, error: `节点 id 重复: ${n.id}` }
       if (typeof n.label !== 'string') return { ok: false, error: `节点 ${n.id} 缺少 label` }
+      if (n.type != null && !(['box', 'ellipse', 'diamond', 'text', 'icon'] as readonly string[]).includes(n.type)) {
+        return { ok: false, error: `节点 ${n.id} 的 type 非法: ${n.type}` }
+      }
+      if (n.icon != null && !(SKETCH_ICON_NAMES as readonly string[]).includes(n.icon)) {
+        return { ok: false, error: `节点 ${n.id} 的 icon 不在手绘词库: ${n.icon}` }
+      }
       if (n.col != null && (n.col < 0 || n.col > 5)) return { ok: false, error: `节点 ${n.id} 的 col 越界（0-5）` }
       if (n.row != null && (n.row < 0 || n.row > 4)) return { ok: false, error: `节点 ${n.id} 的 row 越界（0-4）` }
       known.add(n.id)

@@ -21,6 +21,7 @@ import signal
 import subprocess
 import sys
 import time
+import traceback
 import uuid
 from typing import Any, Awaitable, Callable
 
@@ -408,6 +409,7 @@ def run_forever(worker_id: str | None = None, *, poll_seconds: float | None = No
                 break
             except Exception as exc:  # noqa: BLE001
                 print(f"[worker] loop error: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
+                traceback.print_exc(file=sys.stderr)
                 time.sleep(max(0.2, interval))
     finally:
         task_queue.unregister_worker(worker_id)
