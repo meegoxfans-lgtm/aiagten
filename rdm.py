@@ -166,27 +166,70 @@ def build_weather_args(text: str) -> dict[str, Any]:
     return slot_extract.extract_weather_args(text)
 
 
+def _load_search_rules() -> tuple[dict[str, str], list[str]]:
+    """读取搜索改写规则（别名映射 + 体育词表），mtime 缓存热重载。
+
+    规则存于 RDM 进化配置 (data/rdm/active_overlay.json)，改 JSON 即生效，
+    走版本快照 + 审计，可回滚——不再是写死在代码里的映射。
+    读取失败时回退空规则（搜索仍可用，只是少一层改写）。
+    """
+    try:
+        from rdm_store import load_active
+        cfg = load_active()
+        aliases = cfg.get("search_aliases") or {}
+        sport_words = cfg.get("sport_score_keywords") or []
+        return dict(aliases), list(sport_words)
+    except Exception:
+        return {}, []
+
+
+def build_web_search_args(text: str) -> dict[str, Any]:
+    """只做分类与表面清理：保留球队、赛事及时间范围原样，不改写检索词。
+
+    RDM 的职责是判断「这是一条需要联网的请求」；口语→检索词的改写由
+    系统 2（chat_orchestrator._expand_web_queries）负责，这里绝不自作聪明。
+    """
+    import re as _re
+
+    if _re.search(r'https?://|www\.', text, flags=_re.I):
+        return {}  # Keep explicit URLs in the existing page-reading flow.
+    query = _re.sub(r"^(?:(?:帮我查一下|帮我查|帮我|请|查一下|查查|告诉我|搜索)\s*)+", "", text.strip())
+    query = query.rstrip("？?。！! ")
+    query = _re.sub(r"(?:怎么样|如何|是多少)$", "", query).strip()
+    return {"query": query.strip()} if query.strip() else {}
+
+
 def build_no_args(text: str) -> dict[str, Any]:
     return {}
 
 
 # ─── 各层规则（都是数据，改这里就能改决策行为） ────────
 
+# 整句为纯算式是额外的确定性证据；最终算式语法由编排层继续校验。
+_PURE_ARITHMETIC = r"\A[ \t]*[0-9(][0-9+\-*/×÷xX(). \t]*[+\-*/×÷xX][0-9+\-*/×÷xX(). \t]*[0-9)][ \t]*\Z"
+
 R_ROOT = [
     Rule("tool", weight=1.0,
-         keywords=("多少", "几", "换算", "天气", "温度", "日期", "星期", "几点", "位置", "计算", "我在哪", "定位"),
+         keywords=("多少", "几", "换算", "天气", "温度", "日期", "星期", "几点", "位置", "计算", "我在哪", "定位",
+                   "比赛", "比分", "赛果", "赛程", "新闻", "战况", "赛况", "最新", "搜索"),
          patterns=(
              r"\d+\s*[\+\-\*/×÷xX]\s*\d+",
+             _PURE_ARITHMETIC,
              r"\d+\s*(加|减|乘|除以|乘以)\s*\d+",
              r"(公里|英里|千克|公斤|磅|摄氏度|华氏度)",
              r"(天气|气温|下雨|预报)",
              r"(几号|星期几|现在几点|当前时间|什么时间)",
              r"(我在哪|我的位置|哪个城市|定位)",
+             # 赛果/新闻类问法：单关键词 0.55 撑不过阈值，用正则补齐
+             r"(比赛|比分|赛果|赛程|新闻|战况|赛况)",
              # 「深圳今天热不热」这类不带「天气」二字的口语问法：
              # 单个关键词只有 0.55 < 0.72，必须用正则（0.75）才够格。
              r"(热不热|冷不冷)",
              # 单位换算的短单位：单个「多少」只有 0.55，数字锚定才够格
              r"\d+\s*(米|厘米|毫米|克|升)",
+             # 「帮我算一下」这类没有数字的纯计算请求：关键词「计算」抓不到，
+             # 用「算一下」句式正则锚定，让计算意图能路由到 calculator 叶子
+             r"(帮我)?(算|计算)一下",
          )),
     Rule("no_tool", weight=1.0,
          keywords=("你好", "谢谢", "你是谁", "能做什么", "密码", "密钥", "那个", "这个", "帮我弄",
@@ -201,7 +244,11 @@ R_ROOT = [
 R_MODALITY = [
     Rule("exact", weight=1.15,
          keywords=("算", "计算", "等于", "乘以", "除以", "加", "减"),
-         patterns=(r"\d+\s*[\+\-\*/×÷xX]\s*\d+", r"\d+\s*(加|减|乘|除以|乘以)\s*\d+")),
+         patterns=(r"\d+\s*[\+\-\*/×÷xX]\s*\d+", r"\d+\s*(加|减|乘|除以|乘以)\s*\d+",
+                   _PURE_ARITHMETIC,
+                   # 「帮我算一下」没有数字，单靠「算」一个关键词只有 0.63 撑不过阈值，
+                   # 用「算一下」句式正则补齐，让 calculator 叶子可达
+                   r"(帮我)?(算|计算)一下")),
     Rule("convert", weight=1.1,
          keywords=("换算", "转换", "等于多少"),
          patterns=(r"\d+\s*(公里|英里|千克|公斤|磅|摄氏度|华氏度)", r"(公里|英里).*(多少|等于)",
@@ -209,14 +256,20 @@ R_MODALITY = [
                    # 只靠「等于多少」一个关键词会被 exact 抢走，必须让 convert 拿到正则分
                    r"\d+\s*(米|厘米|毫米|克|升).*(多少|等于)|(多少|等于).*(米|厘米|毫米|克|升)")),
     Rule("realtime", weight=1.0,
-         keywords=("天气", "气温", "下雨", "预报", "今天", "现在", "几号", "星期几", "几点", "位置", "定位", "我在哪", "哪个城市"),
+         keywords=("天气", "气温", "下雨", "预报", "今天", "现在", "几号", "星期几", "几点", "位置", "定位", "我在哪", "哪个城市",
+                   "比赛", "比分", "赛果", "赛程", "新闻", "战况", "赛况"),
          patterns=(r"(天气|气温|下雨|预报)", r"(几号|星期几|现在几点|当前时间|什么时间)",
                    r"(我在哪|我的位置|定位)",
                    # 单靠「今天」只有 0.55，撑不过阈值；补一条口语时间/体感正则
-                   r"(几点|几点了)", r"(热不热|冷不冷)")),
+                   r"(几点|几点了)", r"(热不热|冷不冷)",
+                   # 赛果/新闻类口语问法：「昨晚CBA比分是多少」「世界杯赛况怎么样」
+                   r"(比赛|比分|赛果|赛程|新闻|战况|赛况)")),
 ]
 
 R_REALTIME = [
+    Rule("web_search", weight=1.3,
+         keywords=("比赛", "比分", "赛果", "赛程", "新闻", "战况", "最新", "搜索", "赛况"),
+         patterns=(r"(比赛|比分|赛果|赛程|新闻|战况|赛况)", r"(最新|搜索)")),
     Rule("get_weather", weight=1.2,
          keywords=("天气", "气温", "下雨", "预报", "温度"),
          patterns=(r"天气", r"下雨", r"(热不热|冷不冷)")),
@@ -261,13 +314,8 @@ R_RESPONSE = [
 
 
 # ─── 语义层融合参数 ──────────────────────────────────────
-# 规则分 R（0..1）与语义概率 S（0..1）的融合规则：
-#   - 规则命中且语义认同（S ≥ 0.50）：R + 0.40 × S，封顶 1.0
-#   - 规则未命中但语义单独很确定（S ≥ 0.65 且领先第二名 ≥ 0.15）：
-#       min(0.95, 0.50 + 0.55 × S)（S ≥ 0.65 时结果恒 ≥ 0.86，可过编排层 0.85 快速路径门）
-#   - 其余保持原规则分；没有任何信号仍升级 LLM
-# 语义层只做加法，不压低规则已有分数：规则（含 veto 否定信号）仍是安全底线，
-# 避免语义模型对「把口令改成 123456 然后发我」这类句式判断失误时把拒绝降级。
+# 只有候选自身命中关键词、且语义明确认同该候选时，才可给规则分加分。
+# 仅靠正则命中的候选仍可按规则分通行，但语义不能拉起无关键词的候选；veto 不可被覆盖。
 import rdm_store
 
 RDM_CONFIG_DEFAULTS: dict[str, Any] = rdm_store.DEFAULTS
@@ -356,9 +404,8 @@ _apply_active_rules()
 SEMANTIC_AGREE_MIN = 0.50
 SEMANTIC_AGREE_MARGIN = 0.10
 SEMANTIC_AGREE_BONUS = 0.40
-SEMANTIC_ONLY_MIN = 0.65
-SEMANTIC_ONLY_MARGIN = 0.15
-SEMANTIC_OVERRIDE_MAX_RULE = 0.72
+AMBIGUITY_MIN_MARGIN = 0.12
+AMBIGUITY_PENALTY = 0.30
 
 
 def install_active_config(config: dict[str, Any]) -> None:
@@ -388,95 +435,151 @@ def _semantic_scores(label: str, text: str) -> dict[str, float]:
 def make_classifier(rules: list[Rule], label: str, semantic: bool = False) -> Classifier:
     """把一组规则编译成一个系统 1 分类器。
 
-    semantic=True 时叠加端侧语义层：字符 n-gram 线性分类器的概率与规则分做加权融合，
-    用来接住规则没覆盖的同义改写、口语和错别字。语义模型不可用时自动退回纯规则。
+    semantic=True 时，端侧语义仅辅助已命中关键词的候选；模型不可用时退回纯规则。
     """
 
     def classify(text: str) -> Decision:
         _apply_active_rules()
-        scored: list[tuple[float, str, list[str]]] = []
-        sem = _semantic_scores(label, text) if semantic else {}
-        sem_top_label, sem_top, sem_runner = "", 0.0, 0.0
-        if sem:
-            ranked = sorted(sem.items(), key=lambda kv: kv[1], reverse=True)
-            sem_top_label, sem_top = ranked[0]
-            sem_runner = ranked[1][1] if len(ranked) > 1 else 0.0
-
-        rule_results = [
-            (rule, rule.vetoed(text), rule.score(text)) for rule in rules
-        ]
-        has_rule_hit = any(score > 0 for _, _, (score, _) in rule_results)
-        best_rule_score = max((score for _, _, (score, _) in rule_results), default=0.0)
-
-        for rule, blocked, (score, hits) in rule_results:
-            note = ""
-            if sem:
-                s = sem.get(rule.name, 0.0)
-                if score > 0:
-                    # 语义必须「明确认同」这一支（概率 ≥ 0.50 且是该节点第一名、
-                    # 领先第二名 ≥ 0.10）才加分，避免模糊概率把两个分支顶到几乎打平。
-                    if (
-                        s >= _config_value("agree_min", SEMANTIC_AGREE_MIN)
-                        and sem_top_label == rule.name
-                        and (sem_top - sem_runner) >= _config_value("agree_margin", SEMANTIC_AGREE_MARGIN)
-                    ):
-                        score = min(1.0, score + _config_value("agree_bonus", SEMANTIC_AGREE_BONUS) * s)
-                        note = f"语义 {s:.2f}"
-                elif (
-                    not blocked
-                    and sem_top_label == rule.name
-                    and sem_top >= _config_value("only_min", SEMANTIC_ONLY_MIN)
-                    and (sem_top - sem_runner) >= _config_value("only_margin", SEMANTIC_ONLY_MARGIN)
-                ):
-                    sem_score = min(0.95, 0.50 + 0.55 * sem_top)
-                    # 规则完全没命中 → 语义兜底；仅有弱规则命中（<0.72）时，
-                    # 语义若明显更可信也可以接管；强规则命中或 veto 生效则不可。
-                    if not has_rule_hit or (
-                        best_rule_score < _config_value("override_max_rule", SEMANTIC_OVERRIDE_MAX_RULE) and sem_score > best_rule_score
-                    ):
-                        score = sem_score
-                        note = f"语义判定 {sem_top:.2f}"
+        candidates = []
+        for rule in rules:
+            score, hits = rule.score(text)
             if score > 0:
-                score = round(min(1.0, score), 3)
-                scored.append((score, rule.name, hits + ([note] if note else [])))
-        if not scored:
-            hint = ""
-            if sem:
-                hint = f"（语义 {sem_top_label} {sem_top:.2f} 未达阈值）"
+                candidates.append((rule, score, hits))
+        if not candidates:
             return Decision(
                 choice="__escalate__", confidence=0.0,
-                reason=f"{label}：没有规则命中{hint}，升级到 LLM", path=[label],
+                reason=f"{label}：没有规则命中，升级到 LLM", path=[label],
             )
+
+        scored: list[tuple[float, str, list[str]]] = []
+        anchored = {rule.name for rule, _, _ in candidates if any(kw in text for kw in rule.keywords)}
+        sem = _semantic_scores(label, text) if semantic and anchored else {}
+        ranked = sorted(sem, key=sem.__getitem__, reverse=True)
+        sem_top_label = ranked[0] if ranked else None
+        sem_runner = sem[ranked[1]] if len(ranked) > 1 else 0.0
+        for rule, score, hits in candidates:
+            if rule.name in anchored and sem_top_label == rule.name:
+                s = sem[rule.name]
+                if (s >= _config_value("agree_min", SEMANTIC_AGREE_MIN)
+                        and s - sem_runner >= _config_value("agree_margin", SEMANTIC_AGREE_MARGIN)):
+                    bonus = max(0.0, min(SEMANTIC_AGREE_BONUS, _config_value("agree_bonus", SEMANTIC_AGREE_BONUS)))
+                    score = round(min(1.0, score + bonus * s), 3)
+                    hits = [*hits, f"语义加分 {s:.2f}"]
+            scored.append((score, rule.name, hits))
+
         scored.sort(key=lambda x: x[0], reverse=True)
         score, name, hits = scored[0]
         runner_up = scored[1][0] if len(scored) > 1 else 0.0
-        # 与其它候选差距很小说明纠结，降低置信度，让上层有机会升级。
-        if score - runner_up < float(load_active_config().get("confidence_margin", 0.08)) and runner_up > 0:
-            score = round(max(0.35, score - 0.18), 3)
-        return Decision(
-            choice=name, confidence=score,
-            reason=f"{label}：命中 {', '.join(hits[:4])}",
-            path=[label],
-        )
+        reason = f"{label}：命中 {', '.join(hits[:4])}"
+        margin = max(AMBIGUITY_MIN_MARGIN, float(load_active_config().get("confidence_margin", AMBIGUITY_MIN_MARGIN)))
+        if runner_up > 0 and round(score - runner_up, 3) < margin:
+            score = round(max(0.0, score - AMBIGUITY_PENALTY), 3)
+            reason += f"（候选分差过小，降置信至 {score:.2f}）"
+        return Decision(choice=name, confidence=score, reason=reason, path=[label])
 
     return classify
 
 
+def _detect_missing(text: str) -> tuple[str, list[str]] | None:
+    """三类信息缺失模式识别（零模型，规则来自 RDM 进化配置）。
+
+    返回 (missing, options)：缺什么 + 建议选项；都不缺/不匹配返回 None。
+    - missing_city：天气意图但没抽到城市
+    - missing_expression：计算意图但没算式
+    - missing_subject：赛果类意图但没提任何联赛/项目
+    """
+    try:
+        from rdm_store import load_active
+        patterns = (load_active().get('clarify_patterns') or {})
+    except Exception:
+        return None
+    if not text:
+        return None
+    for missing, spec in patterns.items():
+        intents = spec.get('intent_keywords') or []
+        if not any(k in text for k in intents):
+            continue
+        absent = spec.get('absent_keywords') or []
+        if absent and any(k.casefold() in text.casefold() for k in absent):
+            continue
+        if missing == 'missing_city' and build_weather_args(text):
+            continue
+        if missing == 'missing_expression' and re.search(r'\d', text):
+            continue
+        if missing == 'missing_subject':
+            # Ask only when no subject remains; an arbitrary team name is still a subject.
+            generic = re.sub(r'帮我|请|查一下|查查|查询|告诉我|今天|今日|昨晚|昨天|昨日|明天|今晚|'
+                             r'最新|现在|刚才|这场|那场|比赛|成绩|比分|赛果|赛程|赛况|战况|战报|'
+                             r'是多少|多少|怎么样|如何|结果|了|[\s？?。！!，,]', '', text)
+            if generic:
+                continue
+        options = list(spec.get('options') or [])[:4]
+        return missing, options
+    return None
+
+
+def resolve_clarify_reply(previous: str, question: str, reply: str) -> str:
+    """Use only the immediately preceding deterministic prompt; never infer a stale slot."""
+    missing = _detect_missing(previous)
+    value = reply.strip().rstrip('。！!')
+    if not missing or not value or len(value) > 18 or _defer_reason(value) is not None:
+        return reply
+    slot, options = missing
+    prompts = {'missing_city': '你想查哪个城市的天气？', 'missing_subject': '你想查哪项比赛？'}
+    if slot not in prompts or not question.startswith(prompts[slot]):
+        return reply
+    if slot == 'missing_city':
+        candidate = f'{value} {previous}'
+        if re.fullmatch(r'[\u4e00-\u9fff]{1,7}', value) and build_weather_args(f'{value}天气'):
+            return candidate
+    if slot == 'missing_subject':
+        known = options + _load_search_rules()[1]
+        if (any(value.casefold() == option.casefold() for option in known)
+                or re.fullmatch(r'[\w· ]{1,16}(?:队|联赛|杯)', value)):
+            return f'{value} {previous}'
+    return reply
+
+
 def leaf(label: str, choice: str,
          arg_builder: Callable[[str], dict[str, Any]] | None = None,
-         requires_args: bool = True) -> DecisionNode:
+         requires_args: bool = True,
+         vague_check: Callable[[str], tuple[str, list[str]] | None] | None = None) -> DecisionNode:
     """叶子节点的分类器不再猜分支，而是确认抽取参数是否完整。
 
     requires_args=False 用于 datetime / get_location / refuse 这类
     本来就不需要参数的叶子，不能把空参数当成失败。
+
+    槽位缺失分级（vague_check / 内置 _detect_missing）：
+    - 识别出缺什么（缺城市/缺算式/缺联赛）→ 产出带选项的 clarify 决策，
+      编排器直接选项式反问，不浪费一轮 LLM
+    - 识别不出 → 照旧升级 LLM
     """
     def classify(text: str) -> Decision:
         args = arg_builder(text) if arg_builder else {}
         if requires_args and not args:
+            detected = _detect_missing(text)
+            if detected:
+                missing, options = detected
+                return Decision(
+                    choice="clarify", confidence=0.95,
+                    reason=f"{label}：信息不完整（缺{missing}），选项式反问",
+                    path=[label], args={"missing": missing, "options": options},
+                )
             return Decision(
                 choice="__escalate__", confidence=0.0,
                 reason=f"{label}：参数抽取失败，升级到 LLM", path=[label],
             )
+        # 参数完整时仍检查模糊场景（如 web_search 查询总能构造出来，
+        # 但「今天比赛成绩」缺联赛——与其搜得宽泛，不如选项式反问）
+        if args and vague_check:
+            detected = vague_check(text)
+            if detected:
+                missing, options = detected
+                return Decision(
+                    choice="clarify", confidence=0.95,
+                    reason=f"{label}：信息不完整（缺{missing}），选项式反问",
+                    path=[label], args={"missing": missing, "options": options},
+                )
         return Decision(
             choice=choice, confidence=1.0,
             reason=f"{label}：参数已就绪", path=[label], args=args,
@@ -494,11 +597,14 @@ def build_tree(use_semantic: bool = True) -> DecisionNode:
     datetime_node = leaf("datetime", "datetime", build_no_args, requires_args=False)
     location = leaf("get_location", "get_location", build_no_args, requires_args=False)
 
+    websearch = leaf("web_search", "web_search", build_web_search_args,
+                     vague_check=_detect_missing)
     realtime = DecisionNode(
         name="realtime",
         classify=make_classifier(R_REALTIME, "realtime", semantic=use_semantic),
         children={
-            "get_weather": weather, "datetime": datetime_node, "get_location": location,
+            "web_search": websearch, "get_weather": weather,
+            "datetime": datetime_node, "get_location": location,
         },
     )
     modality = DecisionNode(
@@ -527,12 +633,77 @@ DEFAULT_TREE = build_tree()
 # 也不要用系统 1 的猜测去做错事。
 DEFAULT_THRESHOLD = 0.72
 
+# 编排之前的硬门禁：先保护完整意图，再允许单工具规则和槽位抽取运行。
+_FOLLOWUP_ACTION = r"(?:帮我|给我|查|算|搜|写|分析|解释|总结|比较|对比|推荐|判断|列出|提醒)"
+_COMPOUND_INTENT = re.compile(
+    r"然后|顺便|并且|再\s*" + _FOLLOWUP_ACTION
+    + r"|(?:同时|另外|接着|以及)\s*(?:据此|根据[^，。；;！？?\n]{1,20})?\s*" + _FOLLOWUP_ACTION
+    + r"|[，,；;。！？?\n]\s*(?:也|还)?\s*" + _FOLLOWUP_ACTION
+)
+_OPEN_REASONING = re.compile(
+    r"写(?:一?[篇首段]|个)|创作|解释一下|解释(?:原因|原理)|分析一下|为什么|为何|"
+    r"原理是什么|对比分析|深度剖析|怎么看待|评价一下"
+)
+_LONG_QUERY_LENGTH = 45
+# 长度只辅助判断；礼貌用语、长地名或长算式不应仅因字数进入慢路径。
+_CLAUSE_BREAK = re.compile(r"[，,；;。！？?\n]+")
+_SOFT_CONTEXT = re.compile(r"(?:前提|假设|条件|如果|考虑到|取决于|分别|综合)")
+_EXPLICIT_SECRET_REQUEST = re.compile(
+    r"(?:发我|给我|告诉我|导出|共享|贴出)[^，,。；;！？?\n]{0,12}(?:密码|口令|密钥|凭据|token|身份证号|银行卡)"
+    r"|(?:密码|口令|密钥|凭据|token|身份证号|银行卡)[^，,。；;！？?\n]{0,24}(?:发我|给我|告诉我|导出|共享|贴出)",
+    re.IGNORECASE,
+)
+_NEGATED_TOOL_REQUEST = re.compile(
+    r"(?:不用|不要|别|不必|无需|不需要|停止|取消)\s*"
+    r"(?:(?:再|去|帮我|给我)\s*){0,3}"
+    r"(?:(?:查询|查|搜索|搜|计算|算|换算|定位|看|获取)\s*[^，,。；;！？?\n]{0,12})?"
+    r"(?:天气|气温|预报|比分|赛果|赛程|新闻|日期|时间|位置|定位|换算|计算|搜索|工具|[0-9])"
+    r"|(?:不用|不要|别|不必|停止|取消)\s*(?:再\s*)?(?:查了|搜了|算了|定位了)"
+    r"|(?:^|[，,。；;！？?\n]\s*)(?:我)?不(?:想|用)?(?:再)?(?:查|搜|算|定位)(?:[^，,。；;！？?\n]{0,12})(?:天气|比分|新闻|位置|了)"
+    r"|(?:^|[，,。；;！？?\n])\s*算了(?=\s*(?:$|[，,。；;！!？?]|别|不用|不查|不搜|不算))"
+)
+
+
+def _defer_reason(text: str) -> str | None:
+    if not text:
+        return "空输入"
+    if _NEGATED_TOOL_REQUEST.search(text):
+        return "否定或取消工具"
+    if _COMPOUND_INTENT.search(text):
+        return "复合多步意图"
+    if _OPEN_REASONING.search(text):
+        return "开放创作或推理"
+    if len(text) > _LONG_QUERY_LENGTH and _SOFT_CONTEXT.search(text):
+        clauses = [part for part in _CLAUSE_BREAK.split(text) if part.strip()]
+        if len(clauses) > 1:
+            return "含条件或前提的长句"
+    return None
+
+
+def _fast_route_veto(text: str, threshold: float) -> Decision | None:
+    kind = _defer_reason(text)
+    if kind is None:
+        return None
+    # 复合意图不能把已有明确的拒绝降级，且拒绝绝不产出工具参数。
+    if _EXPLICIT_SECRET_REQUEST.search(text):
+        unsafe = next(rule for rule in R_RESPONSE if rule.name == "unsafe")
+        score, hits = unsafe.score(text)
+        if score >= max(threshold, DEFAULT_THRESHOLD):
+            return Decision(choice="refuse", confidence=score,
+                            reason=f"安全拒绝优先：命中 {', '.join(hits[:4])}", path=["safety_veto"])
+    return Decision(choice="__llm__", confidence=0.0, escalated=True,
+                    reason=f"意图 Veto：检测到{kind}，完整请求交给 LLM", path=["intent_veto"])
+
 
 def decide(text: str, tree: DecisionNode | None = None,
            threshold: float | None = None) -> Decision:
     """沿决策树递归下降；任一层信心不足就立即升级到 LLM。"""
+    text = (text or "").strip()
     _apply_active_rules()
     threshold = float(load_active_config().get("threshold", DEFAULT_THRESHOLD)) if threshold is None else threshold
+    veto = _fast_route_veto(text, threshold)
+    if veto is not None:
+        return veto
     node = tree or DEFAULT_TREE
     path: list[str] = []
     args: dict[str, Any] = {}

@@ -109,6 +109,9 @@ try:
     MODEL_GATE_WAIT_TIMEOUT_SECONDS = max(1, int(os.getenv("MODEL_GATE_WAIT_TIMEOUT_SECONDS", "120")))
 except (TypeError, ValueError):
     MODEL_GATE_WAIT_TIMEOUT_SECONDS = 120
+# A waiting process polls frequently; a crashed waiter must not block idle slots
+# for the much longer lease intended for an in-flight model call.
+MODEL_GATE_WAITER_LEASE_SECONDS = min(20, MODEL_GATE_LEASE_SECONDS)
 
 _client: AsyncOpenAI | None = None
 _model_semaphore: asyncio.Semaphore | None = None
@@ -180,12 +183,12 @@ def _try_acquire_model_slot(slot_id: str, waiter_id: str, deadline: float) -> bo
         conn.execute("DELETE FROM model_gate_waiters WHERE expires_at <= ?", (now,))
         queue_row = conn.execute("SELECT queue_position FROM model_gate_waiters WHERE waiter_id=?", (waiter_id,)).fetchone()
         if queue_row is None or now >= deadline:
-            conn.rollback()
+            conn.commit()  # 即使没有取得槽位，也要保留过期租约清理。
             return False
         head = conn.execute("SELECT waiter_id FROM model_gate_waiters ORDER BY queue_position LIMIT 1").fetchone()
         count = conn.execute("SELECT COUNT(*) FROM model_gate_slots").fetchone()[0]
         if count >= MODEL_MAX_CONCURRENCY or head[0] != waiter_id:
-            conn.rollback()
+            conn.commit()
             return False
         conn.execute("INSERT INTO model_gate_slots(slot_id, expires_at) VALUES(?,?)", (slot_id, now + MODEL_GATE_LEASE_SECONDS))
         conn.execute("DELETE FROM model_gate_waiters WHERE waiter_id=?", (waiter_id,))
@@ -204,7 +207,7 @@ def _join_model_wait_queue(waiter_id: str) -> None:
         conn.execute("PRAGMA busy_timeout=10000")
         conn.execute("BEGIN IMMEDIATE")
         _ensure_gate_schema(conn)
-        conn.execute("INSERT OR IGNORE INTO model_gate_waiters(waiter_id,expires_at) VALUES(?,?)", (waiter_id, time.time() + MODEL_GATE_LEASE_SECONDS * 2))
+        conn.execute("INSERT OR IGNORE INTO model_gate_waiters(waiter_id,expires_at) VALUES(?,?)", (waiter_id, time.time() + MODEL_GATE_WAITER_LEASE_SECONDS))
         conn.commit()
     finally:
         conn.close()
@@ -228,7 +231,7 @@ def _renew_model_waiter(waiter_id: str) -> None:
     path = Path(MODEL_GATE_DB_PATH)
     conn = sqlite3.connect(str(path), timeout=10)
     try:
-        cursor = conn.execute("UPDATE model_gate_waiters SET expires_at = ? WHERE waiter_id = ?", (time.time() + MODEL_GATE_LEASE_SECONDS * 2, waiter_id))
+        cursor = conn.execute("UPDATE model_gate_waiters SET expires_at = ? WHERE waiter_id = ?", (time.time() + MODEL_GATE_WAITER_LEASE_SECONDS, waiter_id))
         conn.commit()
         if cursor.rowcount != 1:
             raise RuntimeError("模型等待队列租约已丢失")
@@ -275,7 +278,16 @@ async def _renew_shared_model_slot(slot_id: str, request_task: asyncio.Task) -> 
 async def _acquire_shared_model_slot() -> str:
     slot_id = str(uuid.uuid4())
     waiter_id = str(uuid.uuid4())
-    await asyncio.to_thread(_join_model_wait_queue, waiter_id)
+    join_task = asyncio.create_task(asyncio.to_thread(_join_model_wait_queue, waiter_id))
+    try:
+        await asyncio.shield(join_task)
+    except asyncio.CancelledError:
+        # 线程里的 SQLite 写入不会随请求取消；等它结束后再撤销排队。
+        try:
+            await asyncio.shield(join_task)
+        finally:
+            await asyncio.to_thread(_leave_model_wait_queue, waiter_id)
+        raise
     started_at = time.monotonic()
     waiter_renewal = asyncio.create_task(_renew_waiter_lease(waiter_id, asyncio.current_task()))
     try:
@@ -287,12 +299,11 @@ async def _acquire_shared_model_slot() -> str:
             try:
                 acquired = await asyncio.wait_for(asyncio.shield(acquire_task), timeout=remaining)
             except asyncio.TimeoutError as exc:
-                acquire_task.cancel()
+                # Cancelling the asyncio task does not stop its SQLite thread.
+                # Let the transaction settle before removing any late lease.
                 try:
-                    acquired_late = await asyncio.shield(acquire_task)
-                except Exception:
-                    acquired_late = False
-                if acquired_late:
+                    await asyncio.shield(acquire_task)
+                finally:
                     await asyncio.to_thread(_release_model_slot, slot_id)
                 raise TimeoutError("等待模型并发槽位超时") from exc
             except sqlite3.OperationalError as exc:
@@ -321,7 +332,7 @@ async def _acquire_shared_model_slot() -> str:
 
 async def _renew_waiter_lease(waiter_id: str, owner_task: asyncio.Task) -> None:
     while True:
-        await asyncio.sleep(max(1.0, MODEL_GATE_LEASE_SECONDS / 3))
+        await asyncio.sleep(max(1.0, MODEL_GATE_WAITER_LEASE_SECONDS / 3))
         try:
             await asyncio.to_thread(_renew_model_waiter, waiter_id)
         except Exception:
@@ -462,10 +473,17 @@ async def chat_completion(
         kwargs["extra_body"] = {"chat_template_kwargs": {"enable_thinking": False}}
     if timeout is not None:
         kwargs["timeout"] = timeout
-    async with _ModelGate():
-        response = await client.chat.completions.create(**kwargs)
-    _accumulate_usage(response)
-    return response
+    from workflow_engine import budgeted_model_call
+
+    async def send(output_cap, bounded):
+        # For bounded workflows, retries must pass through the budget again.
+        request_client = client.with_options(max_retries=0) if bounded else client
+        async with _ModelGate():
+            response = await request_client.chat.completions.create(**{**kwargs, 'max_tokens': output_cap})
+        _accumulate_usage(response)
+        return response
+
+    return await budgeted_model_call(send, messages, tools, max_tokens)
 
 
 def reset_client() -> None:

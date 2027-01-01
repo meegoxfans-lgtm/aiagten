@@ -15,6 +15,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+from collections import deque
 from pathlib import Path
 
 SIGNALS_PATH = '/api/harness/signals'
@@ -27,7 +28,13 @@ SENSITIVE = re.compile(
     r'(?:密码|密钥|访问令牌)\s*[:=：]\s*\S|\bBearer\s+\S|https?://[^/\s]+:[^/\s]+@', re.I)
 URGENT = re.compile(r'紧急|立刻|马上|报警|宕机|截止|\b(?:ddl|urgent|asap|fatal|critical)\b', re.I)
 ACTION = re.compile(r'会议|日程|待办|跟进|提醒|https?://|\btodo\b', re.I)
-LOG_ALERT = re.compile(r'\b(?:error|exception|fatal|critical|alert)\b|报警|宕机', re.I)
+LOG_ALERT = re.compile(r'\b(?:error|exception|fatal|critical|alert)\b|报错|报警|宕机', re.I)
+MEETING = re.compile(r'会议|开会|\bmeeting\b', re.I)
+TODO = re.compile(r'待办|跟进|提醒|\btodo\b', re.I)
+HTTP_LINK = re.compile(r'https?://[^\s<>"\']+', re.I)
+PRIVATE_QUERY = re.compile(r'(?:^|[?&#])(?:pwd|passcode|password|token|access_token|auth|key|api_key|secret|signature|sig)=', re.I)
+MEETING_HOSTS = {'meeting.tencent.com', 'voovmeeting.com', 'meet.google.com', 'teams.microsoft.com', 'zoom.us'}
+MAX_PENDING = 40
 
 
 def endpoint(raw: str) -> str:
@@ -102,7 +109,7 @@ def read_clipboard() -> str:
         root.withdraw()
         return root.clipboard_get()
     except tk.TclError:
-        raise ValueError('剪贴板没有可读取的文本。') from None
+        return ''
     finally:
         root.destroy()
 
@@ -141,6 +148,147 @@ def log_signals(path: Path, limit: int) -> list[dict]:
     return signals[-limit:]
 
 
+def clipboard_watch_signal(text: str) -> dict | None:
+    text = text.strip()
+    if not 1 <= len(text) <= MAX_TEXT or SENSITIVE.search(text):
+        return None
+    links = [link.rstrip('。，；）)]') for link in HTTP_LINK.findall(text)]
+    meeting_link = False
+    for link in links:
+        try:
+            url = urllib.parse.urlsplit(link)
+            host = url.hostname or ''
+        except ValueError:
+            return None
+        if url.username is not None or url.password is not None:
+            return None
+        if PRIVATE_QUERY.search(urllib.parse.unquote(link)):
+            return None
+        meeting_link |= any(host == allowed or host.endswith('.' + allowed) for allowed in MEETING_HOSTS)
+    if links and (MEETING.search(text) or meeting_link):
+        kind = 'clipboard_link'
+    elif LOG_ALERT.search(text):
+        kind = 'clipboard_error_log'
+    elif TODO.search(text):
+        kind = 'clipboard_todo'
+    else:
+        return None
+    signal = make_signal(text, 'desktop_clipboard', kind)
+    signal['event_type'] = kind
+    return signal
+
+
+class LogFollower:
+    """Only read bytes added after startup; preserve incomplete lines between polls."""
+
+    def __init__(self, path: Path):
+        self.path = path.absolute()
+        if not self.path.is_file():
+            raise ValueError('请指定一个现有的普通日志文件。')
+        with self.path.open('rb') as stream:
+            info = self._stat(stream)
+            self.identity = (info.st_dev, info.st_ino)
+            self.offset = info.st_size
+            stream.seek(max(0, self.offset - 1))
+            self.skip_fragment = self.offset > 0 and stream.read(1) != b'\n'
+
+    @staticmethod
+    def _stat(stream):
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError('日志来源必须是普通文件。')
+        return info
+
+    def poll(self) -> list[dict]:
+        try:
+            with self.path.open('rb') as stream:
+                info = self._stat(stream)
+                identity = (info.st_dev, info.st_ino)
+                if identity != self.identity or info.st_size < self.offset:
+                    self.identity, self.offset, self.skip_fragment = identity, 0, False
+                stream.seek(self.offset)
+                data = stream.read(TAIL_BYTES)
+        except FileNotFoundError:  # A rotated file may briefly be absent.
+            return []
+        if not data:
+            return []
+        boundary = data.rfind(b'\n')
+        if boundary < 0:
+            if len(data) >= TAIL_BYTES:
+                self.offset += len(data)
+                self.skip_fragment = True
+            return []
+        signals = []
+        for line in data[:boundary].split(b'\n'):
+            self.offset += len(line) + 1
+            if self.skip_fragment:
+                self.skip_fragment = False
+                continue
+            try:
+                text = line.decode('utf-8-sig').strip()
+                if LOG_ALERT.search(text) and not PRIVATE_QUERY.search(urllib.parse.unquote(text)):
+                    signals.append(make_signal(text, 'local_log', 'log_alert'))
+            except ValueError:
+                continue
+        return signals
+
+
+class DesktopWatch:
+    def __init__(self, *, clipboard: bool, log_path: Path | None):
+        self.clipboard = clipboard
+        initial = read_clipboard() if clipboard else ''
+        self.clipboard_digest = self._digest(initial)
+        self.log = LogFollower(log_path) if log_path is not None else None
+        self.pending: deque[dict] = deque()
+        self.retry_at = 0.0
+        self.failures = 0
+
+    @staticmethod
+    def _digest(text: str) -> bytes:
+        return hashlib.sha256(text.encode('utf-8', errors='replace')).digest()
+
+    def poll(self, url: str) -> None:
+        collected = []
+        if self.clipboard:
+            text = read_clipboard()
+            digest = self._digest(text)
+            if digest != self.clipboard_digest:
+                self.clipboard_digest = digest
+                signal = clipboard_watch_signal(text)
+                if signal is not None:
+                    collected.append(signal)
+        if self.log is not None:
+            collected.extend(self.log.poll())
+        room = MAX_PENDING - len(self.pending)
+        self.pending.extend(collected[:room])
+        if len(collected) > room:
+            print(f'本地待发队列已满，跳过 {len(collected) - room} 条新信号。', file=sys.stderr)
+        if time.monotonic() < self.retry_at:
+            return
+        for _ in range(min(5, len(self.pending))):
+            try:
+                result = post_signal(url, self.pending[0])
+            except urllib.error.HTTPError as exc:
+                if 400 <= exc.code < 500 and exc.code not in (408, 429):
+                    self.pending.popleft()
+                    print(f'接口拒绝信号（HTTP {exc.code}），已跳过。', file=sys.stderr)
+                    continue
+                self._backoff()
+                break
+            except (OSError, http.client.HTTPException, ValueError):
+                self._backoff()
+                break
+            self.pending.popleft()
+            self.failures = 0
+            self.retry_at = 0.0
+            print('Harness 已接收信号。' if result == 'stored' else 'Harness 已接收过该信号。')
+
+    def _backoff(self) -> None:
+        self.failures = min(self.failures + 1, 6)
+        self.retry_at = time.monotonic() + min(60, 2 ** self.failures)
+        print(f'本机接口暂不可用；保留 {len(self.pending)} 条待发信号并延后重试。', file=sys.stderr)
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--url', default=os.getenv('HARNESS_API_URL') or DEFAULT_URL)
@@ -151,10 +299,32 @@ def main(argv=None) -> int:
     log.add_argument('path', type=Path)
     log.add_argument('--limit', type=int, choices=range(1, 21), default=5, metavar='1–20')
     log.add_argument('--send', action='store_true', help='提交筛选出的告警；默认只报告数量')
+    watch = commands.add_parser('watch', help='显式开启前台监听，只采集新内容')
+    watch.add_argument('--clipboard', action='store_true', help='持续检查新复制的会议链接、待办和报错')
+    watch.add_argument('--log', type=Path, help='只跟踪指定 UTF-8 日志新追加的告警')
+    watch.add_argument('--interval', type=int, default=3, choices=range(1, 61), metavar='1–60')
     args = parser.parse_args(argv)
     sent = duplicates = 0
+    watcher = None
     try:
         url = endpoint(args.url)
+        if args.source == 'watch':
+            if not args.clipboard and args.log is None:
+                raise ValueError('请显式指定 --clipboard 和/或 --log。')
+            if not sys.stdin.isatty():
+                raise ValueError('自动采集只允许在交互终端前台运行。')
+            print(f'将把符合条件的新内容自动保存到 {url}；不会回填旧内容。')
+            sources = ['剪贴板'] if args.clipboard else []
+            if args.log is not None:
+                sources.append(f'单个日志文件 {args.log}')
+            if input(f"监听：{', '.join(sources)}。请勿复制或选择敏感资料，输入 yes 启动：").strip() != 'yes':
+                print('已取消，未读取或发送。')
+                return 0
+            watcher = DesktopWatch(clipboard=args.clipboard, log_path=args.log)
+            print('开始监听，按 Ctrl+C 停止。')
+            while True:
+                time.sleep(args.interval)
+                watcher.poll(url)
         if args.source == 'message':
             signals = [make_signal(input('输入要上报的消息：'), 'desktop_cli', 'manual_message')]
         elif args.source == 'clipboard':
@@ -181,6 +351,9 @@ def main(argv=None) -> int:
         print(f'Harness 已保存 {sent} 条信号，跳过重复 {duplicates} 条。')
         return 0
     except (EOFError, KeyboardInterrupt):
+        if watcher is not None:
+            print(f'已停止，丢弃内存中 {len(watcher.pending)} 条未确认信号。', file=sys.stderr)
+            return 0
         print(f'已取消；取消前接口已确认 {sent} 条。', file=sys.stderr)
     except urllib.error.HTTPError as exc:
         print(f'上报失败（HTTP {exc.code}，此前接口已确认 {sent} 条）。', file=sys.stderr)

@@ -11,10 +11,36 @@ from evolution_base import BaseOverlayStore, atomic_json as _atomic_json, file_k
 
 ROOT = Path(__file__).resolve().parent
 DEFAULTS: dict[str, Any] = {
-    'version': 1, 'threshold': 0.72, 'confidence_margin': 0.08,
-    'semantic': {'agree_min': 0.50, 'agree_margin': 0.10, 'agree_bonus': 0.40,
-                 'only_min': 0.65, 'only_margin': 0.15, 'override_max_rule': 0.72},
+    'version': 1, 'threshold': 0.72, 'confidence_margin': 0.12,
+    'semantic': {'agree_min': 0.50, 'agree_margin': 0.10, 'agree_bonus': 0.40},
     'weights': {}, 'enabled_keywords': {}, 'enabled_patterns': {}, 'added_patterns': {},
+    # 联网搜索查询改写规则 (数据配置, 非硬编码): 别名替换 + 体育词表
+    'search_aliases': {'男篮': 'CBA', '女篮': 'WCBA'},
+    'sport_score_keywords': [
+        '男篮', '女篮', '篮球', 'CBA', 'NBA', '排球', '足球', '世界杯',
+        '奥运', '亚运', '全运', '比赛', '赛程', '赛况', '战报',
+        '中超', '中甲', '英超', '西甲', '意甲', '德甲', '法甲', '亚冠',
+        'WCBA', 'NBL', '总决赛',
+    ],
+    # 模糊澄清规则 (数据配置): 三类信息缺失模式 → 选项式反问
+    'clarify_patterns': {
+        'missing_city': {
+            'intent_keywords': ['天气', '气温', '下雨', '预报', '多少度', '冷不冷', '热不热'],
+            'options': ['北京', '上海', '广州', '深圳', '杭州', '成都', '武汉', '西安'],
+        },
+        'missing_expression': {
+            'intent_keywords': ['算一下', '帮我算', '计算一下', '算个', '算算', '等于多少'],
+            'options': [],
+        },
+        'missing_subject': {
+            'intent_keywords': ['比赛成绩', '比赛结果', '赛果', '赛程', '战况', '战报', '比分', '赛况'],
+            # 出现这些联赛/项目关键词时不算缺对象 (男篮走别名映射, 也要算有对象)
+            'absent_keywords': ['CBA', 'NBA', 'WCBA', 'NBL', '中超', '中甲', '英超', '西甲',
+                               '意甲', '德甲', '法甲', '亚冠', '世界杯', '奥运', '亚运',
+                               '全运', '男篮', '女篮', '村BA'],
+            'options': ['CBA', 'NBA', '中超', '英超', '西甲', '意甲'],
+        },
+    },
 }
 
 
@@ -30,10 +56,36 @@ def _normalize(value: Any) -> dict[str, Any]:
     semantic = value.get('semantic', {})
     if not isinstance(semantic, dict):
         raise ValueError('semantic 必须是 JSON 对象')
-    merged['semantic'] = {**DEFAULTS['semantic'], **semantic}
+    # 旧版配置可继续加载，但不再保留或启用语义独立补盲参数。
+    merged['semantic'] = {key: semantic.get(key, default) for key, default in DEFAULTS['semantic'].items()}
     for key in ('weights', 'enabled_keywords', 'enabled_patterns', 'added_patterns'):
         if not isinstance(merged.get(key), dict):
             raise ValueError(f'{key} 必须是 JSON 对象')
+    # 搜索改写规则校验: 别名映射必须 {str: str}, 体育词表必须全字符串
+    aliases = merged.get('search_aliases')
+    if not isinstance(aliases, dict) or not all(
+        isinstance(k, str) and isinstance(v, str) and k and v for k, v in aliases.items()
+    ):
+        raise ValueError('search_aliases 必须是 {非空字符串: 非空字符串} 映射')
+    sport_words = merged.get('sport_score_keywords')
+    if not isinstance(sport_words, list) or not all(isinstance(w, str) and w for w in sport_words):
+        raise ValueError('sport_score_keywords 必须是非空字符串列表')
+    # 模糊澄清规则校验: 三类模式各自需要 intent_keywords, options/absent_keywords 可选
+    clarify_patterns = merged.get('clarify_patterns')
+    if not isinstance(clarify_patterns, dict) or not clarify_patterns:
+        raise ValueError('clarify_patterns 必须是至少含一个模式的 JSON 对象')
+    for name, spec in clarify_patterns.items():
+        if not isinstance(spec, dict):
+            raise ValueError(f'clarify_patterns.{name} 必须是 JSON 对象')
+        intents = spec.get('intent_keywords')
+        if not isinstance(intents, list) or not intents or not all(
+            isinstance(k, str) and k for k in intents
+        ):
+            raise ValueError(f'clarify_patterns.{name}.intent_keywords 必须是非空字符串列表')
+        for key in ('options', 'absent_keywords'):
+            val = spec.get(key, [])
+            if not isinstance(val, list) or not all(isinstance(x, str) for x in val):
+                raise ValueError(f'clarify_patterns.{name}.{key} 必须是字符串列表')
     threshold, margin = float(merged['threshold']), float(merged['confidence_margin'])
     if not 0 < threshold <= 1 or not 0 <= margin <= 1:
         raise ValueError('threshold/confidence_margin 超出合法范围')

@@ -4,12 +4,94 @@ from __future__ import annotations
 import asyncio
 import json
 import time
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable
 
 
 class WorkflowError(ValueError):
     """Invalid workflow definition or execution state."""
+
+
+class WorkflowBudgetExceeded(WorkflowError):
+    """The workflow cannot safely send another paid model request."""
+
+
+_USAGE_KEYS = ('prompt_tokens', 'cached_tokens', 'uncached_prompt_tokens', 'completion_tokens')
+
+
+class _Budget:
+    def __init__(self, limit: int):
+        self.limit = limit
+        self.spent = self.reserved = self.unconfirmed = 0
+        self.denied = False
+        self.changed = asyncio.Event()
+
+
+@dataclass
+class _NodeBudget:
+    shared: _Budget
+    cap: int | None
+    usage: dict[str, int] = field(default_factory=lambda: dict.fromkeys(_USAGE_KEYS, 0))
+    calls: int = 0
+
+
+_node_budget: ContextVar[_NodeBudget | None] = ContextVar('workflow_node_budget', default=None)
+
+
+def _estimate_input(messages, tools):
+    # Count UTF-8 bytes of the full serialized input plus protocol overhead.
+    # This is conservative for common tokenizers, not a provider-side guarantee.
+    def serialize(value):
+        return value.model_dump(mode='json') if hasattr(value, 'model_dump') else str(value)
+
+    payload = json.dumps({'messages': messages, 'tools': tools or []}, ensure_ascii=False, default=serialize)
+    return len(payload.encode('utf-8')) + 32 + 8 * (len(messages) + len(tools or []))
+
+
+async def budgeted_model_call(send, messages, tools, max_tokens):
+    """Reserve each provider call, including tool continuations and explicit retries."""
+    node = _node_budget.get()
+    if node is None:
+        return await send(max_tokens, False)
+    cap = min(max_tokens, node.cap) if node.cap is not None else max_tokens
+    budget = node.shared
+    if not budget.limit:
+        return await send(cap, False)
+    estimate = _estimate_input(messages, tools)
+    while True:
+        remaining = budget.limit - budget.spent
+        if remaining <= estimate:
+            budget.denied = True
+            raise WorkflowBudgetExceeded('剩余 token 不足以发送下一次模型请求')
+        output_cap = min(cap, remaining - estimate)
+        reservation = estimate + output_cap
+        if reservation <= remaining - budget.reserved:
+            # No await between checking and reserving: all nodes run on this loop.
+            budget.reserved += reservation
+            break
+        await budget.changed.wait()
+    node.calls += 1
+    actual = None
+    try:
+        response = await send(output_cap, True)
+        usage = getattr(response, 'usage', None)
+        prompt = getattr(usage, 'prompt_tokens', None)
+        completion = getattr(usage, 'completion_tokens', None)
+        if all(type(value) is int and value >= 0 for value in (prompt, completion)):
+            cached = min(prompt, max(0, int(getattr(getattr(usage, 'prompt_tokens_details', None), 'cached_tokens', 0) or 0)))
+            for key, value in zip(_USAGE_KEYS, (prompt, cached, prompt - cached, completion)):
+                node.usage[key] += value
+            actual = prompt + completion
+        return response
+    finally:
+        budget.reserved -= reservation
+        # A timed-out request may still be billed. Never reuse its allowance blindly.
+        budget.spent += reservation if actual is None else actual
+        if actual is None:
+            budget.unconfirmed += reservation
+        budget.changed.set()
+        budget.changed = asyncio.Event()
 
 
 @dataclass
@@ -96,6 +178,9 @@ def validate_workflow(workflow: dict[str, Any]) -> dict[str, Any]:
         if node["type"] == "tool" and (not isinstance(node.get("tool"), str) or not node["tool"]):
             raise WorkflowError(f"工具节点 {node_id} 必须指定 tool")
         if node["type"] == "agent":
+            limit = node.get("max_tokens", 800)
+            if type(limit) is not int or limit < 1:
+                raise WorkflowError(f"Agent 节点 {node_id} max_tokens 必须是正整数")
             tools = node.get("tools", [])
             if not isinstance(tools, list) or any(not isinstance(name, str) or not name for name in tools):
                 raise WorkflowError(f"Agent 节点 {node_id} tools 必须是工具名数组")
@@ -198,6 +283,7 @@ async def execute_workflow(
     started = time.perf_counter()
     max_hops = int(workflow.get("max_hops", len(nodes)))
     max_total_tokens = int(workflow.get("max_total_tokens", 0))
+    budget = _Budget(max_total_tokens)
     truncated = False
     hop_index = 0
 
@@ -208,22 +294,32 @@ async def execute_workflow(
             return {"id": node_id, "status": "skipped", "output": None, "usage": {}, "duration_ms": 0, "attempts": 0}
         local_started = time.perf_counter()
         last_error = ""
-        usage: dict[str, int] = {}
-        for attempt in range(int(node.get("max_retries", 0)) + 1):
-            try:
-                async with semaphore:
-                    raw = await asyncio.wait_for((runner or _default_runner)(node, node_context), timeout=float(node.get("timeout_seconds", 90)))
-                result = raw if isinstance(raw, NodeResult) else NodeResult(**raw) if isinstance(raw, dict) and "output" in raw else NodeResult(output=raw)
-                usage = {key: max(0, int(result.usage.get(key, 0) or 0)) for key in aggregate}
-                return {"id": node_id, "status": "completed", "output": result.output, "usage": usage, "duration_ms": round((time.perf_counter() - local_started) * 1000, 2), "attempts": attempt + 1}
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                last_error = f"{type(exc).__name__}: {exc}"[:500]
-        return {"id": node_id, "status": "failed", "output": None, "usage": usage, "error": last_error, "duration_ms": round((time.perf_counter() - local_started) * 1000, 2), "attempts": int(node.get("max_retries", 0)) + 1}
+        meter = _NodeBudget(budget, node.get('max_tokens', 800) if node['type'] == 'agent' else None)
+        def record(status, attempts, output=None, usage=None, error=None):
+            return dict(id=node_id, status=status, output=output, usage=meter.usage if meter.calls else usage or {},
+                        duration_ms=round((time.perf_counter() - local_started) * 1000, 2), attempts=attempts,
+                        **({'error': error} if error else {}))
+
+        token = _node_budget.set(meter)
+        retries = int(node.get('max_retries', 0))
+        try:
+            for attempt in range(retries + 1):
+                try:
+                    async with semaphore:
+                        raw = await asyncio.wait_for((runner or _default_runner)(node, node_context), timeout=float(node.get('timeout_seconds', 90)))
+                    result = raw if isinstance(raw, NodeResult) else NodeResult(**raw) if isinstance(raw, dict) and 'output' in raw else NodeResult(output=raw)
+                    usage = {key: max(0, int(result.usage.get(key, 0) or 0)) for key in aggregate}
+                    return record('completed', attempt + 1, result.output, usage)
+                except WorkflowBudgetExceeded as exc:
+                    return record('truncated', attempt + 1, error=str(exc))
+                except Exception as exc:
+                    last_error = f'{type(exc).__name__}: {exc}'[:500]
+            return record('failed', retries + 1, error=last_error)
+        finally:
+            _node_budget.reset(token)
 
     while pending:
-        ready = [node_id for node_id in pending if all(dep in states for dep in nodes[node_id].get("depends_on", []))]
+        ready = [node_id for node_id in nodes if node_id in pending and all(dep in states for dep in nodes[node_id].get('depends_on', []))]
         if not ready:
             raise WorkflowError("执行状态无法前进；工作流依赖状态损坏")
         # A failed dependency blocks descendants; skipped branch nodes are considered resolved.
@@ -243,7 +339,8 @@ async def execute_workflow(
                 records[node_id] = {"id": node_id, "status": "truncated", "output": None, "usage": {}, "duration_ms": 0, "attempts": 0}
                 pending.remove(node_id)
             continue
-        if max_total_tokens and aggregate["prompt_tokens"] + aggregate["completion_tokens"] >= max_total_tokens:
+        if max_total_tokens and max(budget.spent, aggregate['prompt_tokens'] + aggregate['completion_tokens']) >= max_total_tokens:
+            budget.denied = True
             truncated = True
             for node_id in ready:
                 states[node_id] = "truncated"
@@ -253,14 +350,18 @@ async def execute_workflow(
         batch = await asyncio.gather(*(run_node(nodes[node_id]) for node_id in ready))
         for item in batch:
             node_id = item["id"]
-            states[node_id] = item["status"]
+            states[node_id] = item['status']
+            truncated |= item['status'] == 'truncated'
             records[node_id] = item
             pending.remove(node_id)
             if item["status"] == "completed":
                 outputs[node_id] = item.get("output")
             for key in aggregate:
-                aggregate[key] += int(item.get("usage", {}).get(key, 0) or 0)
-        if max_total_tokens and aggregate["prompt_tokens"] + aggregate["completion_tokens"] > max_total_tokens:
+                aggregate[key] += int(item.get('usage', {}).get(key, 0) or 0)
+        # External runners that bypass chat_completion can only report usage afterward.
+        budget.spent = max(budget.spent, aggregate['prompt_tokens'] + aggregate['completion_tokens'] + budget.unconfirmed)
+        if max_total_tokens and budget.spent > max_total_tokens:
+            budget.denied = True
             truncated = True
             for node_id in list(pending):
                 states[node_id] = "truncated"
@@ -282,8 +383,10 @@ async def execute_workflow(
         "nodes": [records[node["id"]] for node in workflow["nodes"]],
         "usage": aggregate,
         "total_tokens": aggregate["prompt_tokens"] + aggregate["completion_tokens"],
-        "truncated": truncated,
-        "active_nodes": sum(1 for item in records.values() if item.get("status") == "completed"),
+        'truncated': truncated,
+        'budget_exhausted': budget.denied,
+        'unconfirmed_tokens': budget.unconfirmed,
+        'active_nodes': sum(1 for item in records.values() if item.get("status") == "completed"),
         "wall_ms": round(total_ms, 2),
         "critical_path_ms": round(max(critical.values(), default=0), 2),
     }

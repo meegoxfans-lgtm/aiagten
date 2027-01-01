@@ -9,7 +9,7 @@ from tool_registry import tool_registry, ChatToolDefinition
 async def execute(args: dict[str, Any], context: dict[str, Any]) -> dict[str, Any]:
     fmt = args.get("format", "YYYY-MM-DD HH:mm:ss")
     now = datetime.now()
-    weekdays = ["日", "一", "二", "三", "四", "五", "六"]
+    weekdays = "一二三四五六日"
     format_map = {
         "YYYY-MM-DD": now.strftime("%Y-%m-%d"),
         "HH:mm:ss": now.strftime("%H:%M:%S"),

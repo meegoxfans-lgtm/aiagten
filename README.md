@@ -78,6 +78,8 @@ python app.py
 
 ### Personal Agent / Harness 原型
 
+> 课题级总览（两大瓶颈、架构、实测数据、可复现步骤）见 [`docs/harness-topic.md`](docs/harness-topic.md)。
+
 Phase 1 多模态信号回放：统一信号 API 为 `POST /api/harness/signals`，字段含 `source`、`modality`、`event_type`、`content`、结构化 `payload`、优先级和发生时间。支持文本办公通知、PA 设备 `system` 遥测，以及音频/图像/视频硬件信号元数据；当前硬件适配通过标准合成回放模拟输入，不宣称已连接真实设备。运行 `python harness_replay.py` 可输出固定合成基准 JSON；覆盖日常低频、群聊风暴、重复通知、紧急插队、摄像头图像、眼镜视频和音频模拟信号。基线对每条到达信号单独调用处理器，不去重、不合批；默认 mock，不消耗模型预算。设置 `HARNESS_USE_LLM=1` 且运行 `python harness_replay.py --live-model` 才会逐条调用已配置模型，启动前检查每日剩余预算，不足时拒绝运行。可用 `--output data/replay-baseline.json` 保存结果。
 
 访问 `http://localhost:8000/harness`，使用个人 Wiki（人物、项目、话题、会议）和待跟进事项工作台。记忆页面可编辑、确认、搜索、删除并记录来源；事项可关联记忆、设置到期时间、完成或延后，到期后生成站内提醒。事件支持去重、等待窗口合并、优先级调度与运行记录。
@@ -88,7 +90,11 @@ Phase 1 多模态信号回放：统一信号 API 为 `POST /api/harness/signals`
 - 在 Chat 中直接说「以后群聊里提到广告别提醒我」「这类通知先攒着汇总」或「重点关注项目 Alpha」，模型会调用 `harness_rule` / `harness_focus` 工具，把规则写入 `harness_rules` 或版本化用户指南，**立即生效**且优先于默认启发式；`/api/harness/rules/parse` 规则预览与动态规则管理同时可用。
 - 紧急事件（`priority>=3` 或含紧急词）写入 `urgent=1`，不受等待窗口约束：即使当前批次正持有处理锁，也会唤醒事件 Worker 在下一轮立即抢占处理，不会被普通事件拖住。
 - 非紧急信息进入 `harness_digest_pool`，达到数量阈值或等待超时后由 Worker 自动合并成一条 `digest` 简报推送（也可 `POST /api/harness/digest/flush` 手动触发）。
-- 离线回归：`python test_harness_phase2.py`（44 项）。
+- **双向 RPC 通道** `/ws/rpc`（JSON-RPC 2.0 over WebSocket）：桌面传感器、本地 CLI 等高频客户端单条长连接即可完成 `chat.send` 流式下发、`harness.signal` 信号上报与 `harness.event` 事件推送（seq 游标续传），无需多次 HTTP POST。HTTP + SSE 通道保持原样，浏览器零改造兼容。示例客户端 `python rpc_client.py`。
+- **Turn 内生命周期钩子**：每个 Turn 的 `before_tool_call`（可否决）/ `after_tool_call`（审计）/ `after_file_edit`（文件编辑后自动语法校验）/ `on_turn_complete`（回合结束后台提炼候选 + 刷新 FTS5 索引，绝不阻塞回复）四个节点暴露可配置钩子，配置存 `data/turn_hooks.json`（mtime 热重载），管理接口 `GET/POST /api/harness/hooks`。
+- **轻量事件溯源**：`event_sourcing.py` 作为全库统一写入中心——`record()` 先追加不可变事件到 `system_events` 再同事务更新 Read Model（原子一致）；`replay()` 回放事件流（增量/过滤/实体）；`undo_after()` 补偿器回滚；`archive_expired()` 归档（7 天保留期）。管理 API：`GET /api/harness/events/replay`、`POST /api/harness/events/undo/{seq}`。
+- **DomainEventStore 长期审计时间轴**：独立的 `domain_event_log` 表（含 before/after 快照），`append_event()` 埋点、`replay_entity_timeline()` 按 entity_id 回放完整轨迹（含耗时）、`revert_to_seq()` 精准撤回至指定节点（自动投影回写 + FTS5 刷新）。管理 API：`GET /api/harness/events/history/{entity_id}`、`POST /api/harness/events/history/{entity_id}/revert`。教练 Agent 阅卷时拉取时间轴做根因归因（failed_stage + suggested_fix_target）。
+- 离线回归：`python test_harness_phase2.py`（58 项）、`python test_rpc_channel.py`（7 项）、`python test_turn_hooks.py`（20 项）、`python test_event_sourcing.py`（19 项）、`python test_domain_events.py`（16 项）。
 
 ### 前端构建（修改 frontend/src 后必做）
 
@@ -205,10 +211,10 @@ python rdm_demo.py --text "北京今天天气怎么样" --threshold 0.85 --json
 决策延迟从全量调用 LLM 的 6600ms 降到约 1200ms，决策 token 从 8800 降到 1600。
 这些是规则匹配的理论值，不含工具执行和最终回答生成的开销。
 
-**在对话中生效**：`chat_orchestrator` 在调用 LLM 之前先走 RDM。当系统 1 对工具决策的
-置信度 ≥ 0.85、且该工具在当前技能范围内时，直接执行工具并只让 LLM 总结一次，
-省掉原本的「LLM 选工具」那一轮；否则完全退回原流程。决策路径会以 `[RDM 系统 1]`
-开头的 reasoning chunk 出现在对话流里，用户能看到是谁做的决定。
+**在对话中生效**：`chat_orchestrator` 在调用 LLM 之前先走 RDM。默认置信度门槛为 0.95
+（`AGENT_RDM_CONFIDENCE_GATE` 可调至 0.92–1.0），并且整句必须匹配纯四则算式或已知城市的当日天气，
+工具也必须属于当前技能，才跳过 LLM 选工具。少数固定缺槽问法可直接追问；其余交给 LLM 编排。
+RDM 检测到复合、深度思考或否定工具的信号会在抽取参数前退回 LLM，不执行半句。决策路径可在对话流中看到。
 
 设 `AGENT_RDM_ENABLED=0` 可整体关闭，行为回到纯 LLM 编排。
 系统 1 只负责「决策」，自然语言回答仍由 LLM 生成。
@@ -224,13 +230,12 @@ python rdm_demo.py --text "北京今天天气怎么样" --threshold 0.85 --json
 规则打分之外，系统 1 叠加了一层零下载、零网络的端侧语义分类器（`rdm_semantic.py`）：
 字符 1–3 元哈希向量（512 维）+ 每个决策节点一个多分类逻辑回归，输出概率与规则分融合。
 
-- 规则命中且语义认同（S ≥ 0.50）：`R + 0.40 × S`（封顶 1.0）
-- 规则未命中或只有弱规则命中（< 0.72）时，语义单独很确定（S ≥ 0.65 且领先第二名 ≥ 0.15）：
-  `min(0.95, 0.50 + 0.55 × S)`（S ≥ 0.65 时结果恒 ≥ 0.86，可过编排层 0.85 快速路径门）
-- 语义只做加法、不压低规则分数；规则 veto 生效的分支不允许语义单独拉起；强规则命中优先
+- 仅给自身命中关键词、且被语义明确认同的候选加分：默认 `R + 0.40 × S`（封顶 1.0）
+- 纯正则命中按原规则分处理；零规则命中或被否决的候选不能靠语义拉起
+- 节点前两名分差小于 0.12 时扣 0.30（配置可以扩大分差门槛），让近似打平的分支交给 LLM
 - 模型首次使用时用内置语料 + 可选 `data/rdm_semantic/train.json` 训练，缓存到
   `data/rdm_semantic/model.json`；`RDM_SEMANTIC=0` 可整体关闭退回纯规则
-- `rdm_ga.py` 的规则树（`make_classifier(..., semantic=False)`）不受语义影响，调参口径不变
+- `rdm_ga.py` 的纯规则树不调用语义模型，但通过 `rdm.decide()` 评估时仍受同一意图否决及分差惩罚约束
 
 槽位抽取收拢到 `slot_extract.py`：城市地名表扩到约 250 个并支持「XX市」后缀兜底；
 数字/算式支持中文数字（一百二十三、三点五、两万）和中文运算词；单位别名统一归一。
@@ -239,7 +244,7 @@ python rdm_demo.py --text "北京今天天气怎么样" --threshold 0.85 --json
 ```bash
 python rdm_semantic.py --train              # 重训语义模型
 python rdm_semantic.py --predict "沈阳今天啥天儿"
-python test_rdm_semantic.py                 # 67 项离线回归（语义层 + 槽位 + 安全边界）
+python test_rdm_semantic.py                 # 语义融合、槽位、Veto 与安全边界离线回归
 ```
 
 ## RDM × 遗传算法：给系统 1 调参
@@ -468,6 +473,24 @@ python worker.py --arq     # ARQ Worker 模式（TASK_BROKER=arq，需 Redis）
 - `/harness` 和 React 主页面复用 `static/system-events.js`，按任务 ID 更新进度并展示即时提醒和汇总。连接异常时才启动 5 秒兜底轮询，原生 `EventSource` 重连后停止轮询并补查一次当前状态。每个页面最多一条连接，暂未实现多标签共用；
 - 回归验证：`python test_event_stream.py`（含独立进程写入 → WAL → Web SSE 200ms 增量读的跨进程用例）。
 
+**RPI 三阶段长任务（Research → Plan → Implement）**
+
+工程任务按「先调研、再规划、后实施」三阶段执行，阶段间产物写入 `checkpoint_data`，计划须经人工审批才能进入实施：
+
+- 阶段 1 Research（进度 15%）：只读工具（`local_text_read`、`list_files`、`web_search`）扫描代码库与依赖，产出结构化研究简报；
+- 阶段 2 Plan（进度 45%）：纯推理制定实施蓝图，无工具调用；产出计划后任务转为 `WAITING_APPROVAL`，Worker 释放资源挂起（`task_queue.approve_and_resume()` 恢复为 `PENDING` 续跑，checkpoint 中 `plan_approved` 与可修改的 `modified_plan` 合并）；
+- 阶段 3 Implement（进度 75 → 100%）：实施代码修改与测试验证，续跑时自动跳过已完成阶段；
+- 事件流：Worker 经 `event_bus` 发布 `task_progress` / `rpi_approval_required`，前端 SSE 实时刷新任务卡片并渲染审批卡（研究简报折叠 + 可编辑计划）；API 不可用时自动 Mock 降级保证流程可跑通。
+
+```bash
+curl -X POST http://127.0.0.1:8000/api/tasks/rpi -H "Content-Type: application/json" -d '{"goal": "给 new-agten 增加 /api/health 端点", "auto_approve": false}'
+curl -X POST http://127.0.0.1:8000/api/tasks/{task_id}/approve -H "Content-Type: application/json" -d '{"approved": true, "modified_plan": "批准原计划"}'
+```
+
+核心类与事件流的关系（UML 类图）：
+
+![RPI × 事件驱动 UML 类图](docs/images/rpi-event-driven-uml.svg)
+
 ## Harness 多数据源
 
 服务启动后，在项目目录中运行以下命令。采集器默认直连 `http://127.0.0.1:8000/api/harness/signals`；如服务使用其他端口，在子命令前加 `--url http://127.0.0.1:8013`，也可设置 `HARNESS_API_URL`。
@@ -477,9 +500,14 @@ python harness_sensor.py message                        # 手动输入一条消�
 python harness_sensor.py clipboard                      # 只读一次，输入 yes 才发送
 python harness_sensor.py log ./app.log                  # 只预览符合条件的数量，不发送
 python harness_sensor.py log ./app.log --send           # 提交最近 5 条符合条件的告警
+python harness_sensor.py watch --clipboard             # 前台监听新复制的会议链接、待办和报错
+python harness_sensor.py watch --log ./app.log          # 只跟踪指定日志的新告警
+python harness_sensor.py watch --clipboard --log ./app.log --interval 3
 ```
 
-日志只读取明确指定的单个 UTF-8 文件末尾 64 KiB，默认最多选 5 条完整告警行，不扫描目录或后台轮询。采集器会拦截部分常见密码、密钥和令牌格式，但无法识别所有敏感信息；不要选择包含客户信息或凭据的整份日志。剪贴板无需额外依赖包，但 Python 必须带 Tk 且能访问桌面。
+`watch` 默认不开启，不会随 Web 服务启动。需要在交互终端输入 `yes`，按 `Ctrl+C` 停止；默认每 3 秒检查一次，短暂出现的剪贴板内容可能被跳过。不回填启动时的剪贴板或日志；日志只读明确指定的单个 UTF-8 文件，等到一整行写完才上报，不扫描目录。单次 `log` 命令仍只读取末尾 64 KiB，默认最多选 5 条完整告警行。剪贴板需要 Python 带 Tk 且可访问桌面。
+
+信号只发送到本机回环地址，保存在 Harness 工作台，不进入 Harness 的模型摘要或反馈学习。采集器不会把原文打印到终端；会拦截部分常见密码、密钥和令牌，但不能识别所有敏感信息。私密会议邀请、客户日志等不适合自动转存。连接失败时最多在内存中保留 40 条待发信号并重试，退出后不保留未确认队列。
 
 其他本机程序可向 `POST /api/harness/signals` 发送 JSON，例如 `{"source":"my_program","modality":"system","event_type":"job_completed","content":"离线任务完成","priority":1,"event_id":"job-123"}`。重试请复用稳定的 `event_id`；`signalStored: true` 表示已保存，`duplicate: true` 表示接口判定为重复。这个接口用于本机集成，不应把未经鉴权的入口直接暴露给公网。邮件、日历尚未接入；飞书私聊控制使用下面的独立网关。
 
@@ -502,11 +530,47 @@ python harness_sensor.py log ./app.log --send           # 提交最近 5 条符�
 
 只接受配置的本人账号私发的文本消息；不能查询或取消其他会话、Web 端创建的任务，也不提供任意工具或终端执行。回执写入同一个 SQLite 库后再发送，失败最多尝试六次；飞书回复去重窗口为一小时，长时间离线后的回执不是严格只发一次。失败或预览截断时在本地工作台查看完整结果。启用即允许白名单任务的结果预览发回该飞书私聊；不要用于不应传到飞书的敏感资料。
 
+### 在飞书私聊里直接提问
+
+保持本机 Chat API 运行，设置 `FEISHU_CHAT_ENABLED=1`、`FEISHU_SYNC_DM_TEXT=0`，然后重启飞书网关。网关仅请求 `127.0.0.1`，默认端口为 `8000`（可用 `FEISHU_CHAT_PORT` 修改）。给机器人发「南宁有什么好吃的？」即可提问，普通问答串行处理；发送「帮助」仍可查看原有任务指令。
+
+问答只接收配置的本人私聊文字，独立于网页聊天，不同步到 Harness 事件列表。普通问答复用 Chat 已配置的模型与有限的查询工具（计算、时间、单位换算、天气、网页搜索）；若模型或搜索使用外部服务，相关消息上下文或搜索词可能发往这些服务。普通问答不访问本地文件、不运行命令或工作流、不调用 MCP。请勿发送密钥或其他敏感内容。
+
 ### 把飞书私聊文本同步到 Harness
 
 在网关的本机配置中额外设置 `FEISHU_SYNC_DM_TEXT=1` 并重启网关。本人之后发给机器人的普通文本会进入 Harness 工作台的事件列表，来源为 `feishu`。例如发「明天跟进项目A」，可以由现有本地规则生成跟进事项。普通文本不自动回复，命令及命令回复不会入库为 Harness 对话事件。
 
 只接新收到的私聊文本，不回填历史，不读取群聊、其他联系人对话或附件，不同步网页聊天会话。消息正文按飞书消息 ID 去重：重复投递只入库一次，但主动发送两条相同文本会保留两条。同步失败会退避重试，停用后暂停同步，不删除已存记录；积压超过上限会回复提示重发。成功导入后清空队列里的临时正文，正式记录仍在本机 Harness 库。包含飞书事件的批次只做本地摘要；由该类事件产生的提醒反馈不用于模型学习。Harness 工作台仍应限制为本人可访问。
+
+### 群聊问答（白名单 + 仅 @机器人）
+
+默认关闭，只做问答，不开放任何任务控制指令。开启步骤：
+
+1. 在飞书开放平台为自建应用追加免审权限 `im:message.group_at_msg:readonly`（接收群聊中 @机器人 的消息事件），事件订阅仍为长连接 + `im.message.receive_v1`，保存并发布新版本；把机器人拉进目标群。
+2. 取得三项标识（见下「如何查群聊标识」），在本机 `.env` 配置 `FEISHU_GROUP_ENABLED=1`、`FEISHU_CHAT_ENABLED=1`、`FEISHU_SYNC_DM_TEXT=0`，以及 `FEISHU_BOT_OPEN_ID`（群事件 `message.mentions[].id.open_id` 中的机器人 open_id）、`FEISHU_GROUP_CHAT_IDS`（允许的群 `oc_...`，逗号分隔）、`FEISHU_GROUP_ALLOWED_SENDERS`（允许的群成员 `ou_...`，逗号分隔）。三者缺一不可，标识格式非法会直接拒绝启动。
+3. 重启 `python feishu_gateway.py`，在白名单群内 @机器人 提问验证；回执会 @ 提问人，发「帮助」查看群聊说明。
+
+#### 如何查群聊标识
+
+最省事、零额外权限：启动网关后在目标群里 @机器人 随便发一句（即使白名单未配置、消息被拒也没关系），`data/feishu_gateway.log` 会打印一行「群聊事件诊断」，只含 ID、不含正文：
+
+```
+群聊事件诊断：chat_id=oc_xxx sender_open_id=ou_yyy mention_open_ids=['ou_zzz']
+```
+
+- `chat_id` → `FEISHU_GROUP_CHAT_IDS`
+- `sender_open_id` → `FEISHU_GROUP_ALLOWED_SENDERS`（每个允许触发的成员各 @ 一次即可收集）
+- `mention_open_ids` 中与机器人对应的那个 → `FEISHU_BOT_OPEN_ID`
+
+注意：`FEISHU_BOT_OPEN_ID` 必须取自群事件 `mentions[].id.open_id`（机器人在群消息里的用户身份标识），**不要**用 `/open-apis/bot/v3/info` 返回的 open_id（那是应用身份标识，两者可能不同，会导致 @ 校验全部失败）。若想用 API 批量查群与成员，可额外开通 `im:chat:read` 等群信息权限后调用 `GET /open-apis/im/v1/chats`、`GET /open-apis/im/v1/chats/{chat_id}/members`。
+
+群聊消息必须同时满足：同一自建应用、群在白名单内、发送者在白名单内、`message.mentions` 含本机器人、文本私聊时效与长度校验。文本中的 `@` 占位符会被剥离后再送入本机 `/api/chat`。群聊不执行 `运行`/`进度`/`取消` 等控制指令，不导入 Harness 事件列表，不回填历史消息，也不接收非 @ 的群消息；每个群按「群 + 发送者」隔离对话会话，每群最多排队 3 条、所有群合计最多 30 条，与私聊问答的 3 条配额互不挤占。群聊回复对群内所有人可见，请勿发送敏感资料；若需收群内全部消息，属于敏感权限，不在本方案范围内。
+
+## 工作流模型额度
+
+工作流的 `max_total_tokens` 大于 0 时，内置模型调用会根据完整输入（含工具定义和返回内容）保守估算 token，并给并发调用预留额度、限制单次输出。成功后按服务商返回的用量结算；超时或缺少用量时保守保留预留额。额度不足时不会发出新请求，也不会回退到普通模型回答。`max_total_tokens: 0` 表示不限制总额。
+
+这是单次工作流的 token 预算，不是货币账单上限。输入估算和服务商计费可能不同；绕过内置模型客户端的自定义 runner 只能在返回后统计用量。
 
 ## 统一进化总控
 
@@ -520,47 +584,58 @@ python harness_sensor.py log ./app.log --send           # 提交最近 5 条符�
 ## 项目结构
 
 ```
-newtaskpy/
-  app.py              # FastAPI 主应用
-  chat_service.py     # 聊天服务
-  chat_session.py     # 聊天会话管理
-  chat_orchestrator.py # 聊天编排器 (核心对话流程)
-  deepseek.py         # DeepSeek API 客户端
-  tool_registry.py    # 工具注册表
-  skill_registry.py   # 技能注册表
-  prompt_ga.py        # 提示词进化（遗传算法）
-  rdm.py              # 递归决策模型（系统 1 轻量决策树）
-  rdm_demo.py         # RDM 决策路径演示
-  rdm_billing.py      # RDM 真实账单对比（开关两轮，读 API usage）
-  rdm_open_compare.py # 开放题对照（验证系统1不干预生成类问题）
-  rdm_ga.py           # RDM 规则进化（遗传算法调权重/关键词/阈值/候选正则）
-  rdm_regress.py      # 安全边界回归（该拦的拦住、不该拦的别拦）
-  task_queue.py       # 后台长任务持久化状态机（background_tasks 表 + 原子抢占/心跳/检查点/回收）
-  broker.py           # 任务 Broker 抽象（SQLite 默认 / TASK_BROKER=arq 切换 ARQ + Redis）
-  worker.py           # 独立 Worker 进程（领取并执行 harness / drawcast 长任务，支持 --once / --arq）
-  routers/tasks.py    # 通用后台任务接口 /api/tasks
-  validators.py       # 输入验证
-  tools/              # 工具实现
-    __init__.py       # 自动注册所有工具和技能
-    calculator.py     # 计算器
-    datetime_tool.py  # 日期时间
-    text_transform.py # 文本转换
-    unit_convert.py   # 单位换算
-    get_location.py   # 地理位置
-    get_weather.py    # 天气查询 (wttr.in)
-    web_browse.py     # 网页浏览
-    local_text_read.py # 本地文件读取
-    list_files.py     # 目录列表
-  stream/             # 流式协议
-    __init__.py
-    protocol.py       # chunk 定义
-    lifecycle.py     # 生命周期管理 + NDJSON 流
-  static/             # 前端
-    index.html        # 主页面
-    styles.css        # 样式
-    app.js            # 聊天逻辑
-  requirements.txt
-  .env.example
+./
+  app.py                # FastAPI 应用与入口
+  routers/              # 事件、Harness、任务、知识库、反馈等 HTTP 接口
+    events.py           # 统一 SSE 订阅与游标补发
+    harness.py          # Harness 路由入口
+    tasks.py            # 持久化后台任务 API
+  chat_service.py       # 对话请求、流与会话持久化
+  chat_session.py       # 模型调用与技能上下文
+  chat_orchestrator.py  # 决策、工具调用与对话编排
+  thread_state.py       # 多会话短期记忆
+  deepseek.py           # OpenAI 兼容模型客户端
+  stream/               # NDJSON 协议与流生命周期
+  event_bus.py          # SQLite WAL Outbox、事件游标与订阅
+  harness.py            # 信号处理、分流、提醒与待跟进事项
+  harness_sensor.py     # 本地剪贴板、待办和日志采集器
+  harness_replay.py     # Harness 回放
+  feishu_gateway.py     # 飞书本人私聊入口（默认关闭）
+  feishu_store.py       # 网关待处理消息与回执存储
+  task_queue.py         # 任务状态、领取、心跳与检查点
+  broker.py             # SQLite / ARQ 任务分发抽象
+  worker.py             # 独立后台任务执行进程
+  rdm.py                # 系统 1 决策树
+  rdm_semantic.py       # 本地语义路由辅助
+  rdm_store.py          # RDM 有效规则与历史版本
+  rdm_improve.py        # RDM 进化流程
+  evolution.py          # Prompt / RDM / Workflow 统一进化与回滚
+  evolution_base.py     # 配置存储、快照和审计基础
+  prompt_ga.py          # Prompt 候选生成与评估
+  workflow_engine.py    # 工作流执行与额度控制
+  workflow.json         # 基础工作流配置
+  workflow_improve.py   # 工作流候选回归与发布
+  skill_registry.py     # 技能注册和路由
+  tool_registry.py      # 工具注册
+  tool_runtime.py       # 工具执行
+  tools/                # 计算、天气、网页查询、Harness 控制等实现
+  knowledge_base.py     # 知识库管理
+  kb_qa.py              # 知识库问答
+  web_fallback.py       # 知识库联网兜底
+  sqlite_store.py       # 会话等 SQLite 持久化
+  frontend/             # React / TypeScript / Vite 前端源码
+    src/App.tsx         # 页面入口与视图编排
+    src/components/     # 聊天、Harness 工作台等界面
+    src/hooks/          # 会话和聊天流状态
+  static/
+    dist/               # 前端构建产物（非源码）
+    harness.html        # 独立 Harness 工作台
+    harness-demo.html   # Harness 回放演示
+    system-events.js    # 工作台复用的 SSE 客户端
+  test_*.py             # 后端和集成回归测试
+  docs/                 # 设计与版本说明
+  requirements.txt      # Python 依赖
+  .env.example          # 环境变量示例
   README.md
 ```
 

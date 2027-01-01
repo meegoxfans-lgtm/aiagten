@@ -59,8 +59,10 @@ STATUS_CANCELLING = "CANCELLING"
 STATUS_COMPLETED = "COMPLETED"
 STATUS_FAILED = "FAILED"
 STATUS_CANCELLED = "CANCELLED"
+STATUS_WAITING_APPROVAL = "WAITING_APPROVAL"
 TERMINAL_STATUSES = (STATUS_COMPLETED, STATUS_FAILED, STATUS_CANCELLED)
 ACTIVE_STATUSES = (STATUS_PENDING, STATUS_RUNNING, STATUS_CANCELLING)
+SUSPENDED_STATUSES = (STATUS_WAITING_APPROVAL,)
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS background_tasks (
@@ -231,6 +233,31 @@ def _insert_event(
     _publish_system_event(conn, "task_progress", "worker", task_id, payload, now)
     if task and task["kind"] == "drawcast:render" and status == STATUS_COMPLETED:
         _publish_system_event(conn, "drawcast_render_completed", "worker", task_id, payload, now)
+
+
+def _record_status_event(conn: sqlite3.Connection, task_id: str, previous: str,
+                        new_status: str, note: str = "") -> None:
+    """事件溯源：任务状态转移先写不可变事件（system_events），与 Read Model 同一事务。
+
+    previous/new_status 记录前后状态，回滚（undo_after）按 previous 恢复。
+    同时追加到 domain_event_log 长期审计时间轴（before/after 快照）。
+    """
+    import event_sourcing
+
+    event_sourcing.record(conn, "task_status_changed", task_id,
+                          {"task_id": task_id, "previous_status": previous,
+                           "new_status": new_status, "note": note[:300]},
+                          topic="tasks", source="worker")
+    # 长期审计时间轴埋点（before/after 快照，供时间轴回放 + 精准撤回）
+    try:
+        event_sourcing.domain_events.append_event(
+            entity_type="task", entity_id=task_id, event_type="status_changed",
+            before_state={"status": previous},
+            after_state={"status": new_status, "note": note[:200]},
+            actor="worker", note=f"{previous} → {new_status}",
+        )
+    except Exception:
+        pass
 
 
 def _parse_json(raw: str, default: Any) -> Any:
@@ -465,6 +492,7 @@ def complete(task_id: str, worker_id: str, result: dict[str, Any] | str, message
         if cur.rowcount == 0:
             return False
         _insert_event(conn, task_id, 100, "结果已生成", "info", now, status=STATUS_COMPLETED, current_step=message, result=result, error="")
+        _record_status_event(conn, task_id, STATUS_RUNNING, STATUS_COMPLETED, message)
     return True
 
 
@@ -472,7 +500,7 @@ def mark_cancelled(task_id: str, worker_id: str, message: str = "已停止") -> 
     now = time.time()
     with _write_tx() as conn:
         row = conn.execute(
-            "SELECT progress FROM background_tasks WHERE id=? AND status IN (?,?) AND worker_id=?",
+            "SELECT progress,status FROM background_tasks WHERE id=? AND status IN (?,?) AND worker_id=?",
             (task_id, STATUS_RUNNING, STATUS_CANCELLING, worker_id),
         ).fetchone()
         if row is None:
@@ -482,6 +510,7 @@ def mark_cancelled(task_id: str, worker_id: str, message: str = "已停止") -> 
             (STATUS_CANCELLED, now, message, now, task_id),
         )
         _insert_event(conn, task_id, row["progress"], message, "warn", now, status=STATUS_CANCELLED, current_step=message)
+        _record_status_event(conn, task_id, row["status"], STATUS_CANCELLED, message)
     return True
 
 
@@ -502,6 +531,7 @@ def fail(task_id: str, worker_id: str, error: str, *, retryable: bool = True) ->
                 (STATUS_CANCELLED, error, now, "已停止", now, task_id),
             )
             _insert_event(conn, task_id, row["progress"], f"任务已取消：{error}", "warn", now, status=STATUS_CANCELLED, current_step="已停止", error=error)
+            _record_status_event(conn, task_id, STATUS_CANCELLING, STATUS_CANCELLED, f"任务已取消：{error}")
             return {"ok": True, "status": STATUS_CANCELLED}
         if retryable and row["attempts"] < row["max_attempts"]:
             conn.execute(
@@ -509,13 +539,81 @@ def fail(task_id: str, worker_id: str, error: str, *, retryable: bool = True) ->
                 (STATUS_PENDING, error, f"第 {row['attempts']} 次执行失败，等待重试（可从检查点续跑）", now, task_id),
             )
             _insert_event(conn, task_id, row["progress"], f"执行失败，将重试：{error}", "warn", now, status=STATUS_PENDING, current_step=f"第 {row['attempts']} 次执行失败，等待重试（可从检查点续跑）", error=error)
+            _record_status_event(conn, task_id, STATUS_RUNNING, STATUS_PENDING, f"第 {row['attempts']} 次失败，重排队")
             return {"ok": True, "status": STATUS_PENDING}
         conn.execute(
             "UPDATE background_tasks SET status=?,error=?,finished_at=?,current_step=?,updated_at=? WHERE id=?",
             (STATUS_FAILED, error, now, "执行失败", now, task_id),
         )
         _insert_event(conn, task_id, row["progress"], f"执行失败：{error}", "error", now, status=STATUS_FAILED, current_step="执行失败", error=error)
+        _record_status_event(conn, task_id, STATUS_RUNNING, STATUS_FAILED, f"执行失败：{error}")
         return {"ok": True, "status": STATUS_FAILED}
+
+
+def set_waiting_approval(task_id: str, worker_id: str, result_preview: dict[str, Any]) -> bool:
+    """将 RUNNING 任务置为 WAITING_APPROVAL（保留 checkpoint_data，不触发僵尸超时回收）。"""
+    now = time.time()
+    with _write_tx() as conn:
+        cur = conn.execute(
+            "UPDATE background_tasks SET status=?,result_json=?,current_step=?,updated_at=? "
+            "WHERE id=? AND status=? AND worker_id=?",
+            (STATUS_WAITING_APPROVAL, json.dumps(result_preview, ensure_ascii=False, default=str),
+             "等待人工审批", now, task_id, STATUS_RUNNING, worker_id),
+        )
+        if cur.rowcount == 0:
+            return False
+        _insert_event(conn, task_id, 65, "实施计划已生成，等待人工审批", "info", now,
+                       status=STATUS_WAITING_APPROVAL, current_step="等待人工审批")
+    return True
+
+
+def approve_and_resume(task_id: str, approved: bool = True, modified_plan: str | None = None) -> bool:
+    """用户点击批准/拒绝后调用：批准则合并 plan_approved=True 并重新入队 PENDING 续跑。"""
+    now = time.time()
+    with _write_tx() as conn:
+        row = conn.execute(
+            "SELECT checkpoint_data FROM background_tasks WHERE id=? AND status=?",
+            (task_id, STATUS_WAITING_APPROVAL),
+        ).fetchone()
+        if not row:
+            return False
+        if not approved:
+            conn.execute(
+                "UPDATE background_tasks SET status=?,finished_at=?,current_step=?,updated_at=? WHERE id=?",
+                (STATUS_CANCELLED, now, "用户拒绝实施计划", now, task_id),
+            )
+            _insert_event(conn, task_id, 65, "用户拒绝了实施计划，任务终止", "warn", now,
+                           status=STATUS_CANCELLED, current_step="用户拒绝实施计划")
+            _record_status_event(conn, task_id, STATUS_WAITING_APPROVAL, STATUS_CANCELLED, "用户拒绝 RPI 计划")
+            import event_sourcing
+
+            event_sourcing.record(conn, "rpi_plan_rejected", task_id,
+                                  {"task_id": task_id}, topic="tasks", source="user")
+            return True
+
+        cp = _parse_json(row["checkpoint_data"], {})
+        cp["plan_approved"] = True
+        cp["awaiting_approval"] = False
+        if modified_plan:
+            cp["plan_doc"] = modified_plan
+
+        conn.execute(
+            """
+            UPDATE background_tasks
+            SET status=?, checkpoint_data=?, worker_id='', heartbeat_at=NULL, updated_at=?
+            WHERE id=? AND status=?
+            """,
+            (STATUS_PENDING, json.dumps(cp, ensure_ascii=False, default=str), now, task_id, STATUS_WAITING_APPROVAL),
+        )
+        _insert_event(conn, task_id, 65, "实施计划已批准，Worker 将从断点续跑阶段 3", "info", now,
+                       status=STATUS_PENDING, current_step="实施计划已批准，续跑中")
+        _record_status_event(conn, task_id, STATUS_WAITING_APPROVAL, STATUS_PENDING, "RPI 计划批准，续跑")
+        import event_sourcing
+
+        event_sourcing.record(conn, "rpi_plan_approved", task_id,
+                              {"task_id": task_id, "plan": cp.get("plan_doc", ""),
+                               "modified": bool(modified_plan)}, topic="tasks", source="user")
+        return True
 
 
 def cancel(task_id: str) -> str | None:
@@ -539,12 +637,22 @@ def _cancel_in_tx(conn: sqlite3.Connection, task_id: str, now: float) -> str | N
             (STATUS_CANCELLED, now, "已停止", now, task_id, STATUS_PENDING),
         )
         _insert_event(conn, task_id, row["progress"], "任务在排队阶段被取消", "warn", now, status=STATUS_CANCELLED, current_step="已停止")
+        _record_status_event(conn, task_id, STATUS_PENDING, STATUS_CANCELLED, "排队阶段取消")
+        return STATUS_CANCELLED
+    if status == STATUS_WAITING_APPROVAL:
+        conn.execute(
+            "UPDATE background_tasks SET status=?,finished_at=?,current_step=?,updated_at=? WHERE id=? AND status=?",
+            (STATUS_CANCELLED, now, "已停止", now, task_id, STATUS_WAITING_APPROVAL),
+        )
+        _insert_event(conn, task_id, row["progress"], "等待审批阶段被取消", "warn", now, status=STATUS_CANCELLED, current_step="已停止")
+        _record_status_event(conn, task_id, STATUS_WAITING_APPROVAL, STATUS_CANCELLED, "审批阶段取消")
         return STATUS_CANCELLED
     conn.execute(
         "UPDATE background_tasks SET status=?,current_step=?,updated_at=? WHERE id=? AND status=?",
         (STATUS_CANCELLING, "等待停止", now, task_id, STATUS_RUNNING),
     )
     _insert_event(conn, task_id, row["progress"], "已收到停止请求，等待 Worker 在检查点终止", "warn", now, status=STATUS_CANCELLING, current_step="等待停止")
+    _record_status_event(conn, task_id, STATUS_RUNNING, STATUS_CANCELLING, "请求停止")
     return STATUS_CANCELLING
 
 
@@ -676,12 +784,20 @@ def get_task(task_id: str, include_events: bool = True) -> dict[str, Any] | None
         return None
 
 
-def list_tasks(limit: int = 50, *, kind_prefix: str | None = None, status: str | None = None) -> list[dict[str, Any]]:
+def list_tasks(limit: int = 50, *, kind_prefix: str | None = None,
+               kind_prefixes: list[str] | None = None,
+               status: str | None = None) -> list[dict[str, Any]]:
     clauses: list[str] = []
     params: list[Any] = []
-    if kind_prefix:
-        clauses.append("substr(kind,1,length(?))=?")
-        params.extend([kind_prefix, kind_prefix])
+    prefixes = kind_prefixes if kind_prefixes else ([kind_prefix] if kind_prefix else [])
+    if len(prefixes) > 1:
+        clauses.append("(" + " OR ".join("substr(kind,1,length(?))=?" for _ in prefixes) + ")")
+        for prefix in prefixes:
+            params.extend([prefix, prefix])
+    else:
+        for prefix in prefixes:
+            clauses.append("substr(kind,1,length(?))=?")
+            params.extend([prefix, prefix])
     if status:
         clauses.append("status=?")
         params.append(status.upper())
@@ -715,7 +831,7 @@ def recent_events(limit: int = 100, *, kind_prefix: str | None = None) -> list[d
 
 
 def stats() -> dict[str, Any]:
-    counts = {status: 0 for status in (STATUS_PENDING, STATUS_RUNNING, STATUS_CANCELLING, STATUS_COMPLETED, STATUS_FAILED, STATUS_CANCELLED)}
+    counts = {status: 0 for status in (STATUS_PENDING, STATUS_RUNNING, STATUS_CANCELLING, STATUS_COMPLETED, STATUS_FAILED, STATUS_CANCELLED, STATUS_WAITING_APPROVAL)}
     try:
         with _connect() as conn:
             for row in conn.execute("SELECT status, COUNT(*) AS n FROM background_tasks GROUP BY status").fetchall():

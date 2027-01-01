@@ -50,6 +50,7 @@ export interface ChatMessage {
     content: string
     files?: UploadedFile[]
     blocks?: ChatBlock[]
+    isInterruption?: boolean
     structured?: StructuredRequest | null
 }
 

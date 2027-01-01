@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import re
 import sqlite3
 import time
@@ -11,7 +12,8 @@ from contextlib import closing
 from typing import Any, AsyncIterator, Callable
 
 TOPICS = ("tasks", "harness")
-RETENTION_SECONDS = 3600
+# 事件溯源升级：保留期默认 7 天（EVENT_RETENTION_SECONDS 可调），过期先归档再删。
+RETENTION_SECONDS = float(os.getenv("EVENT_RETENTION_SECONDS", str(7 * 24 * 3600)))
 CLEANUP_SECONDS = 60
 MAX_RETAINED_EVENTS = 2000  # Existing outbox capacity safeguard.
 
@@ -129,10 +131,14 @@ class SQLiteEventBus:
             if len(rows) < 200:
                 await asyncio.sleep(poll)
 
-    async def cleanup_forever(self) -> None:
+    async def cleanup_forever(self, archiver: Callable[[], Any] | None = None) -> None:
+        """周期清理；archiver（若提供）在删除前先归档过期事件（事件溯源）。"""
         while True:
             try:
-                await asyncio.to_thread(self.cleanup)
+                if archiver is not None:
+                    await asyncio.to_thread(archiver)
+                else:
+                    await asyncio.to_thread(self.cleanup)
             except sqlite3.Error:
                 # A transient lock must not stop scheduled cleanup.
                 pass

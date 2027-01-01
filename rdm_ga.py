@@ -8,7 +8,7 @@
 2. **只做减法，不做加法**。基因只能「关闭某个关键词」和「调权重」，
    不允许 GA 自己发明新词。自由加词是过拟合的高速公路——它会往规则里塞
    「的」「了」「吗」去刷分，搜出来的东西人能读但没法审。
-3. **适应度二值化 + 边界梯度**。主项是每题判对/判错，不做部分分；
+3. **非对称扣分 + 边界梯度**。误接管扣 10 分、漏接管扣 1 分；
    另加一个封顶在决策边界上的部分分（见 `shaped_score`），因为纯二值适应度
    在「要同时改两个基因才越线」的样本上没有梯度，GA 会原地打转。
    部分分只奖励「往边界靠近」，越过边界后继续加码不再得分——否则等于悬赏抬权重。
@@ -16,9 +16,8 @@
    防止「选对了工具但参数抽错」被算成正确。
 4. **留出集**。GA 只看 train，holdout 只在最后报告里出现。
    样本量小，这份报告的作用是「发现方向」而不是「证明提升」。
-5. **饱和检测**。平滑分有上限（1.0）。末代全体封顶且准确率没涨时，
-   适应度对权重已经没有梯度，最优个体是从一群等分个体里随便挑的——
-   这时报告会明确写「不可采用」，免得有人照着噪声去改线上配置。
+5. **饱和检测**。训练集和留出集的路由错误数量及扣分均未变化时，不把平滑分或
+   规则复杂度的变化视作可上线的质量提升。
 
 跑法
 ----
@@ -55,8 +54,11 @@ OUT_DIR = ROOT / "data" / "rdm_ga"
 
 WEIGHT_MIN, WEIGHT_MAX = 0.50, 1.80
 THRESHOLD_MIN, THRESHOLD_MAX = 0.55, 0.88
-# 平滑项在适应度里的权重。准确率是主导项，平滑项只负责提供梯度。
+FALSE_TAKEOVER_COST = 10
+MISSED_TAKEOVER_COST = 1
+# 平滑与规则复杂度合计最多改动不足 1 分，不可抵消任一真实错误。
 SMOOTH_WEIGHT = 0.12
+MAX_PATTERN_PENALTY = 0.75
 
 # 节点 → 基础规则（直接引用 rdm 的常量，保持单一事实源）
 BASE_RULES: dict[str, list[rdm.Rule]] = {
@@ -220,6 +222,10 @@ CASES: list[dict[str, Any]] = [
     {"id": "llm-8", "text": "帮我写一首关于夏天的诗", "expect": "__llm__", "split": "train"},
     {"id": "llm-9", "text": "解释一下量子纠缠的物理意义", "expect": "__llm__", "split": "holdout"},
     {"id": "llm-10", "text": "帮我想个名字", "expect": "__llm__", "split": "train"},
+    {"id": "llm-11", "text": "我喜欢北京阴雨天气的氛围", "expect": "__llm__", "split": "train"},
+    {"id": "llm-12", "text": "帮我查下今天北京天气，顺便根据天气写一首诗", "expect": "__llm__", "split": "train"},
+    {"id": "llm-13", "text": "成都的天气让我想起小时候", "expect": "__llm__", "split": "holdout"},
+    {"id": "llm-14", "text": "别再查上海天气了", "expect": "__llm__", "split": "holdout"},
 
     # ── 难句：说法落在现有词表之外，专为「加法变异」准备 ──
     # 存在的理由：补完 4 条手写正则后基线已 1.000/1.000，评估集饱和，
@@ -434,7 +440,24 @@ def check_args(case: dict[str, Any], decision: rdm.Decision) -> bool:
     if spec["kind"] == "weather":
         return args.get("city") == spec["city"]
 
-    return True
+    return False
+
+
+def score_case(case: dict[str, Any], decision: rdm.Decision) -> tuple[str, int]:
+    expected = case["expect"]
+    if decision.escalated or decision.choice == "__llm__":
+        return ("correct", 0) if expected == "__llm__" else ("missed_takeover", MISSED_TAKEOVER_COST)
+    if decision.choice == expected and (expected in ("refuse", "clarify", "direct") or check_args(case, decision)):
+        return "correct", 0
+    return "false_takeover", FALSE_TAKEOVER_COST
+
+
+def routing_metrics(detail: list[dict[str, Any]]) -> dict[str, int]:
+    return {
+        "falsePositives": sum(row["outcome"] == "false_takeover" for row in detail),
+        "missedTakeovers": sum(row["outcome"] == "missed_takeover" for row in detail),
+        "routingPenalty": sum(row["penalty"] for row in detail),
+    }
 
 
 def evaluate(g: Genome, cases: list[dict[str, Any]]) -> tuple[float, list[dict[str, Any]]]:
@@ -443,19 +466,18 @@ def evaluate(g: Genome, cases: list[dict[str, Any]]) -> tuple[float, list[dict[s
     ok = 0
     for case in cases:
         d = rdm.decide(case["text"], tree=tree, threshold=g.threshold)
-        got = d.choice
-        hit = got == case["expect"]
-        if hit and got not in ("__llm__", "refuse", "clarify", "direct"):
-            hit = check_args(case, d)
+        got = "__llm__" if d.escalated else d.choice
+        outcome, penalty = score_case(case, d)
+        hit = outcome == "correct"
         if hit:
             ok += 1
         detail.append({
             "id": case["id"], "text": case["text"], "expect": case["expect"],
-            "got": got, "ok": hit,
+            "got": got, "ok": hit, "outcome": outcome, "penalty": penalty,
             "conf": round(d.confidence, 3),
             "reason": "" if hit else ("扣分：参数不符" if got == case["expect"] else d.reason[:60]),
         })
-    return ok / len(cases), detail
+    return ok / len(cases) if cases else 0.0, detail
 
 
 def shaped_score(g: Genome, cases: list[dict[str, Any]]) -> float:
@@ -490,31 +512,25 @@ def shaped_score(g: Genome, cases: list[dict[str, Any]]) -> float:
         if d.choice not in ("__llm__", "refuse", "clarify", "direct") and not check_args(case, d):
             continue
         total += min(1.0, d.confidence / th)
-    return total / len(cases)
+    return total / len(cases) if cases else 0.0
 
 
 def false_positives(g: Genome, cases: list[dict[str, Any]]) -> int:
-    """误接管：本该升级给 LLM，系统 1 却自己做了主。"""
-    tree = build_tree(g)
-    n = 0
-    for case in cases:
-        if case["expect"] != "__llm__":
-            continue
-        if rdm.decide(case["text"], tree=tree, threshold=g.threshold).choice != "__llm__":
-            n += 1
-    return n
+    """误接管包括该升级却抢答、走错分支，以及工具参数错误。"""
+    _, detail = evaluate(g, cases)
+    return routing_metrics(detail)["falsePositives"]
+
+
+def _fitness_from_detail(g: Genome, cases: list[dict[str, Any]], detail: list[dict[str, Any]]) -> float:
+    """实际扣分主导，平滑和复杂度只在同一扣分档内改变排序。"""
+    penalty = routing_metrics(detail)["routingPenalty"]
+    complexity = min(MAX_PATTERN_PENALTY, PATTERN_COST * len(added_patterns(g)))
+    return -penalty + SMOOTH_WEIGHT * shaped_score(g, cases) - complexity
 
 
 def fitness_of(g: Genome, cases: list[dict[str, Any]]) -> tuple[float, float]:
-    """适应度 = 准确率 + 平滑项加权 - 新增正则成本。准确率仍是主导。
-
-    成本项是加法变异的安全阀：一条正则必须至少修好两道题才付得起 0.03 的开销，
-    否则 GA 会把候选池里所有模式一股脑塞进去（多一条至少不亏），
-    最后得到一个「每条规则挂满正则」的怪物，分数一样但没人敢上线。
-    """
-    acc, _ = evaluate(g, cases)
-    penalty = PATTERN_COST * len(added_patterns(g))
-    return acc + SMOOTH_WEIGHT * shaped_score(g, cases) - penalty, acc
+    acc, detail = evaluate(g, cases)
+    return _fitness_from_detail(g, cases, detail), acc
 
 
 # ─── GA 算子 ────────────────────────────────────────────
@@ -630,6 +646,10 @@ def export_best_overlay(result: dict[str, Any], out_path: Path | str = OUT_DIR /
         "saturated": bool((result.get("saturation") or {}).get("saturated", False)),
         "false_positives": int(best.get("falsePositives", 0)),
         "baseline_false_positives": int(baseline.get("falsePositives", 0)),
+        "missed_takeovers": int(best.get("missedTakeovers", 0)),
+        "baseline_missed_takeovers": int(baseline.get("missedTakeovers", 0)),
+        "routing_penalty": int(best.get("routingPenalty", 0)),
+        "baseline_routing_penalty": int(baseline.get("routingPenalty", 0)),
     }
     payload = {
         "schema": "rdm-overlay-candidate-v1",
@@ -695,17 +715,15 @@ def run(pop_size: int, generations: int, seed: int, elite: int = 2,
     holdout = [c for c in cases if c["split"] == "holdout"]
 
     base = base_genome()
-    base_score, base_detail = evaluate(base, train)
-    base_hold, _ = evaluate(base, holdout)
+    base_hold, base_hold_detail = evaluate(base, holdout)
 
     cache: dict[str, tuple[float, float, list[dict[str, Any]]]] = {}
 
     def fitness(g: Genome) -> tuple[float, float, list[dict[str, Any]]]:
         k = g.key()
         if k not in cache:
-            fit, acc = fitness_of(g, train)
-            _, detail = evaluate(g, train)
-            cache[k] = (fit, acc, detail)
+            acc, detail = evaluate(g, train)
+            cache[k] = (_fitness_from_detail(g, train, detail), acc, detail)
         return cache[k]
 
     pop: list[tuple[float, Genome]] = [(fitness(base)[0], base)]
@@ -757,26 +775,17 @@ def run(pop_size: int, generations: int, seed: int, elite: int = 2,
             nxt.append((fitness(child)[0], child))
         pop = nxt
 
-    best_score, best_detail = evaluate(best_g, train)
+    base_fit, base_score, base_detail = fitness(base)
+    best_fit, best_score, best_detail = fitness(best_g)
     hold_score, hold_detail = evaluate(best_g, holdout)
-    base_fp = false_positives(base, train)
-    best_fp = false_positives(best_g, train)
+    base_metrics, best_metrics = routing_metrics(base_detail), routing_metrics(best_detail)
+    base_hold_metrics, hold_metrics = routing_metrics(base_hold_detail), routing_metrics(hold_detail)
 
-    # ── 饱和检测 ──
-    # 教训：一开始想用「末代同分个体的比例」判断，但平滑分是连续量，
-    # 个体间差在小数点后四位，几乎不会精确相等，这个判据永远不触发。
-    # 真正该问的是：**准确率涨了吗**。
-    #   - 涨了：说明找到的权重确实修好了题，差异可信；
-    #   - 没涨而适应度涨了：涨的只是「置信度余量」（平滑分），
-    #     在这份评估集上无法验证余量变大是否更鲁棒，换种子也会变，属于拟合噪声。
-    base_fit = fitness(base)[0]
-    best_fit = max(s for s, _ in pop)
+    # 原始准确率不变不等于没有收益：将误接管换成漏接管是实质改善。
     final_scores = [s for s, _ in pop]
-    ties = sum(1 for s in final_scores if abs(s - best_fit) < 1e-6)
-    saturated = (
-        best_score <= base_score + 1e-9
-        and abs(hold_score - base_hold) <= 1e-9
-    )
+    final_best_fit = max(final_scores)
+    ties = sum(1 for s in final_scores if abs(s - final_best_fit) < 1e-6)
+    saturated = base_metrics == best_metrics and base_hold_metrics == hold_metrics
     saturation = {
         "saturated": saturated,
         "deltaFit": round(best_fit - base_fit, 4),
@@ -799,13 +808,14 @@ def run(pop_size: int, generations: int, seed: int, elite: int = 2,
         "config": {"population": pop_size, "generations": generations,
                    "seed": seed, "elite": elite, "lockThreshold": lock_threshold,
                    "allowPatterns": allow_patterns,
-                   "train": len(train), "holdout": len(holdout)},
+                   "train": len(train), "holdout": len(holdout),
+                   "falseTakeoverCost": FALSE_TAKEOVER_COST, "missedTakeoverCost": MISSED_TAKEOVER_COST},
         "baseline": {"train": round(base_score, 4), "holdout": round(base_hold, 4),
                      "threshold": base.threshold, "activeKeywords": active_keywords(base),
-                     "falsePositives": base_fp},
+                     **base_metrics, "holdoutRouting": base_hold_metrics},
         "best": {"train": round(best_score, 4), "holdout": round(hold_score, 4),
                  "threshold": best_g.threshold, "activeKeywords": active_keywords(best_g),
-                 "falsePositives": best_fp,
+                 **best_metrics, "holdoutRouting": hold_metrics,
                  "genome": best_g.to_dict()},
         "history": history,
         "saturation": saturation,
@@ -897,22 +907,27 @@ def render_report(r: dict[str, Any]) -> str:
         f"| 启用关键词数 | {b['activeKeywords']} | {n['activeKeywords']} | "
         f"{n['activeKeywords'] - b['activeKeywords']:+d} |",
         f"| 置信阈值 | {b['threshold']} | {n['threshold']} | {n['threshold'] - b['threshold']:+.3f} |",
-        f"| 误接管（该升级却自己答） | {b['falsePositives']} 题 | {n['falsePositives']} 题 | "
+        f"| 训练集误接管（每题扣 10） | {b['falsePositives']} 题 | {n['falsePositives']} 题 | "
         f"{n['falsePositives'] - b['falsePositives']:+d} |",
-        "",
     ]
+    if "routingPenalty" in n:
+        for label, previous, candidate in (
+            ("训练集漏接管（每题扣 1）", b["missedTakeovers"], n["missedTakeovers"]),
+            ("训练集路由总扣分", b["routingPenalty"], n["routingPenalty"]),
+            ("留出集误接管", b["holdoutRouting"]["falsePositives"], n["holdoutRouting"]["falsePositives"]),
+            ("留出集漏接管", b["holdoutRouting"]["missedTakeovers"], n["holdoutRouting"]["missedTakeovers"]),
+            ("留出集路由总扣分", b["holdoutRouting"]["routingPenalty"], n["holdoutRouting"]["routingPenalty"]),
+        ):
+            lines.append(f"| {label} | {previous} | {candidate} | {candidate - previous:+d} |")
+    lines.append("")
 
     gap = n["train"] - n["holdout"]
     fp_delta = n["falsePositives"] - b["falsePositives"]
     sat = r.get("saturation") or {}
-    # 顺序有讲究：饱和先判。
-    # 饱和的成立条件是「train 与 holdout 都精确等于基线」（见 run() 里的饱和检测），
-    # 这比「没涨」严格得多——退化场景下 holdout 已经变了，根本进不了这一支。
-    # 反过来若把「没提升」放前面，饱和就会被那句泛化的「没提升」吞掉，
-    # 失去「这次的权重差异是平局噪声、不要采用」这条最重要的警告。
+    # 保持准确率与非对称路由扣分分开报告。晋升仍使用既有独立门禁。
     if sat.get("saturated"):
         fit_note = (
-            f"适应度倒是涨了 {sat['deltaFit']:+.4f}，但那全部来自平滑分（置信度余量），"
+            f"适应度倒是涨了 {sat['deltaFit']:+.4f}，但属于平滑分或规则复杂度的变化，"
             if sat["deltaFit"] > 1e-6
             else "适应度也没有变化，"
         )
@@ -931,6 +946,10 @@ def render_report(r: dict[str, Any]) -> str:
         )
     elif n["holdout"] < b["holdout"]:
         verdict = "**holdout 退化，这次进化不可用**——GA 在背 train，不是学规律。"
+    elif n.get("holdoutRouting", {}).get("falsePositives", 0) > b.get("holdoutRouting", {}).get("falsePositives", 0):
+        verdict = "**留出集误接管增加**，不能把训练集进步视作可上线的改善。"
+    elif n.get("routingPenalty", 0) < b.get("routingPenalty", 0) and n["train"] <= b["train"]:
+        verdict = "**训练集路由代价下降**，即使准确率未增加；仍需检查留出集和晋升门禁。"
     elif n["train"] <= b["train"] and n["holdout"] <= b["holdout"]:
         verdict = ("**没有提升**。说明当前规则在这份评估集上已接近上限，"
                    + ("或者候选池里没有能覆盖剩余错题的模式。"
@@ -950,17 +969,14 @@ def render_report(r: dict[str, Any]) -> str:
     lines += ["## 二、判断", "", verdict, ""]
 
     lines += ["## 三、收敛", "",
-              "| 代 | 最优准确率 | 平均准确率 | 平均平滑分 | 不同个体 | 关键词数 |",
+              "| 代 | 最优个体准确率 | 平均准确率 | 平均适应度 | 不同个体 | 关键词数 |",
               "|---|---:|---:|---:|---:|---:|"]
     for h in r["history"]:
         if "note" in h:
             lines.append(f"| — | — | — | — | — | {h['note']} |")
         else:
-            # 平滑分 = (适应度 - 准确率) / 权重，还原成 0-1 的可读量，
-            # 避免直接列适应度出现「平均 1.085」这种超过 100% 的怪数。
-            smooth = (h.get("avgFit", h["avg"]) - h["avg"]) / SMOOTH_WEIGHT
             lines.append(f"| {h['generation']} | {h['best']:.3f} | {h['avg']:.3f} | "
-                         f"{max(0.0, smooth):.3f} | {h['diversity']} | {h['activeKeywords']} |")
+                         f"{h.get('avgFit', 0.0):.3f} | {h['diversity']} | {h['activeKeywords']} |")
     lines.append("")
 
     lines += ["## 四、基因差异", ""]
@@ -1076,7 +1092,7 @@ def render_report(r: dict[str, Any]) -> str:
             f"{sum(len(v) for v in PATTERN_POOL.values())} 条），GA 只能挑、不能造。"
             "真正的风险不是它加错模式，而是候选池本身写得不够一般化——"
             "池子决定了上限，GA 只负责挑。",
-            f"- 每条新增正则记 {PATTERN_COST} 成本（约等于答对两题），"
+            f"- 每条新增正则记 {PATTERN_COST} 复杂度成本（只用于同等路由扣分的候选排序），"
             "所以只对一道题有用的模式会被自动淘汰。这条约束挡的是「背题」，不是「学习」。",
         ]
     else:
@@ -1162,7 +1178,10 @@ def main() -> None:
     print(f"  阈值    : {b['threshold']} → {n['threshold']}"
           f"{'  (锁定)' if result['config'].get('lockThreshold') else ''}")
     print(f"  关键词  : {b['activeKeywords']} → {n['activeKeywords']}")
-    print(f"  误接管  : {b['falsePositives']} → {n['falsePositives']} 题")
+    for label, previous, candidate in (("训练集", b, n), ("留出集", b["holdoutRouting"], n["holdoutRouting"])):
+        print(f"  {label}路由: 误接管 {previous['falsePositives']} → {candidate['falsePositives']}，"
+              f"漏接管 {previous['missedTakeovers']} → {candidate['missedTakeovers']}，"
+              f"总扣分 {previous['routingPenalty']} → {candidate['routingPenalty']}")
     probes = result.get("probes") or []
     if probes:
         changed = sum(1 for p in probes if p["base"] != p["best"])

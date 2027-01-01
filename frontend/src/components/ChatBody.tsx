@@ -306,6 +306,14 @@ function renderMessage(msg: ChatMessage, index: number, isStreaming: boolean, sT
         }
         content = (
             <div className="user-bubble">
+                {msg.isInterruption && (
+                    <span className="chat-interruption-badge" title="这条消息在上一轮回复生成时发送">
+                        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                            <path d="M13 5l7 7-7 7M5 5l7 7-7 7" />
+                        </svg>
+                        插话
+                    </span>
+                )}
                 {filesHtml}
                 <div>{textContent || ''}</div>
             </div>
@@ -440,7 +448,7 @@ const ChatBody: React.FC<Props> = ({ messages, isStreaming, streamingText, strea
     if (isEmpty) {
         return (
             <div className="flex-1 overflow-y-auto min-w-0" ref={scrollContainerRef}>
-                <div className="mx-auto w-full max-w-2xl px-3 py-4 sm:px-4 sm:py-6">
+                <div className="chat-column mx-auto w-full px-3 py-4 sm:px-4 sm:py-6">
                     <div className="empty-state flex min-h-[40vh] flex-col items-center justify-center text-center py-4 sm:py-6">
                         <div className="empty-icon-container mb-4 flex h-12 w-12 items-center justify-center rounded-xl sm:h-14 sm:w-14">
                             <svg className="empty-icon h-6 w-6 sm:h-7 sm:w-7" fill="none" stroke="currentColor" viewBox="0 0 24 24">

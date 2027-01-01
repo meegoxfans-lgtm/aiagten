@@ -30,13 +30,8 @@ const Footer: React.FC<Props> = ({ isStreaming, isRetrying, slashCommands, atRef
     const fileInputRef = useRef<HTMLInputElement>(null)
 
     const handleSend = useCallback(() => {
-        if (editorRef.current) {
-            const text = editorRef.current.getText()
-            if (text.trim()) {
-                onSend(text, editorRef.current.getStructuredRequest())
-            }
-        }
-    }, [onSend])
+        editorRef.current?.submit()
+    }, [])
 
     // Expose send function globally for retry/regenerate
     React.useEffect(() => {
@@ -48,7 +43,7 @@ const Footer: React.FC<Props> = ({ isStreaming, isRetrying, slashCommands, atRef
         return (
             <div className="footer-container shrink-0 relative z-10">
                 {isRetrying ? (
-                    <div className="mx-auto flex max-w-2xl items-center justify-center gap-2 px-3 py-2.5 text-sm text-[var(--text-secondary)] sm:px-4">
+                    <div className="mx-auto flex chat-column items-center justify-center gap-2 px-3 py-2.5 text-sm text-[var(--text-secondary)] sm:px-4">
                         <svg className="spinner h-4 w-4" fill="none" viewBox="0 0 24 24">
                             <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" />
                             <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z" />
@@ -56,13 +51,39 @@ const Footer: React.FC<Props> = ({ isStreaming, isRetrying, slashCommands, atRef
                         正在尝试恢复，请稍候...
                     </div>
                 ) : (
-                    <div className="mx-auto flex max-w-2xl items-center justify-center px-3 py-2.5 sm:px-4">
-                        <button className="stop-btn flex items-center gap-2 rounded-lg px-5 py-2 text-sm font-medium" onClick={onCancel}>
-                            <svg className="stop-icon h-4 w-4" fill="currentColor" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="1" /></svg>
-                            停止生成
-                        </button>
-                        <div className="token-usage-slot ml-3 flex shrink-0 items-center justify-center">
-                            <TokenUsage usage={tokenUsage} />
+                    <div className="mx-auto flex chat-column flex-col items-center gap-2 px-3 py-2.5 sm:px-4">
+                        {/* 插话输入：输入新消息后点「插话发送」（或按 Enter）中断当前回复并继续对话 */}
+                        <div className="input-with-usage flex w-full items-stretch gap-2">
+                            <div className="min-w-0 flex-1">
+                                <AIInputEditor
+                                    ref={editorRef}
+                                    placeholder="生成中…输入新消息，点右侧按钮插话中断当前回复"
+                                    slashCommands={slashCommands}
+                                    atReferences={atReferences}
+                                    onSend={onSend}
+                                    onFileDrop={onFileDrop}
+                                    streaming
+                                />
+                            </div>
+                            <button
+                                className="interrupt-send-btn flex shrink-0 items-center gap-1.5 rounded-lg px-4 py-2 text-sm font-medium transition-colors"
+                                onClick={handleSend}
+                                title="中断当前回复并发送新问题（原回复保留，稍后自动续答）"
+                            >
+                                <svg className="h-4 w-4" fill="none" stroke="currentColor" viewBox="0 0 24 24" strokeWidth={2}>
+                                    <path strokeLinecap="round" strokeLinejoin="round" d="M13 5l7 7-7 7M5 5l7 7-7 7" />
+                                </svg>
+                                插话发送
+                            </button>
+                        </div>
+                        <div className="flex items-center gap-2">
+                            <button className="stop-btn flex items-center gap-2 rounded-lg px-5 py-2 text-sm font-medium" onClick={onCancel}>
+                                <svg className="stop-icon h-4 w-4" fill="currentColor" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="1" /></svg>
+                                停止生成
+                            </button>
+                            <div className="token-usage-slot ml-3 flex shrink-0 items-center justify-center">
+                                <TokenUsage usage={tokenUsage} />
+                            </div>
                         </div>
                     </div>
                 )}
@@ -72,7 +93,7 @@ const Footer: React.FC<Props> = ({ isStreaming, isRetrying, slashCommands, atRef
 
     return (
         <div className="footer-container shrink-0 relative z-10">
-            <div className="mx-auto max-w-2xl px-3 py-2 sm:px-4 sm:py-2.5">
+            <div className="mx-auto chat-column px-3 py-2 sm:px-4 sm:py-2.5">
                 {/* File Upload */}
                 <div className="mb-2">
                     <div className="file-upload-area flex cursor-pointer items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5" onClick={() => fileInputRef.current?.click()}>

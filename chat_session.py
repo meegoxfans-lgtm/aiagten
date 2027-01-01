@@ -1,13 +1,27 @@
 """聊天会话管理 (支持 Tool Runtime 增强)"""
 
+from datetime import datetime
 from typing import Any
 
 from skill_registry import skill_registry
 from tool_registry import tool_registry
 from tool_runtime import tool_runtime
-from deepseek import chat_completion, get_model
+from deepseek import chat_completion
 from viz_prompt import with_viz_instruction
 import prompt_store
+
+
+def _date_context(now: datetime) -> str:
+    weekday = "一二三四五六日"[now.weekday()]
+    offset = now.strftime("%z")
+    zone = f"UTC{offset[:3]}:{offset[3:]}"
+    return f"\n\n## 当前日期\n服务器本地日期：{now.date().isoformat()}（星期{weekday}，{zone}）。"
+
+
+def _tool_sort_key(spec: dict[str, Any]) -> tuple[str, str]:
+    function = spec.get("function")
+    name = function.get("name", "") if isinstance(function, dict) else ""
+    return str(spec.get("type", "")), str(name or spec.get("name", ""))
 
 
 class ChatSession:
@@ -29,8 +43,12 @@ class ChatSession:
         return self._skill_id
 
     def get_system_prompt(self) -> str:
-        base = prompt_store.compose_system_prompt(self._skill_id, self._skill.system_prompt)
-        return with_viz_instruction(base)
+        base = self._skill.system_prompt
+        if self._skill_id != "feishu-chat":
+            base = with_viz_instruction(base)
+        prompt = prompt_store.compose_system_prompt(self._skill_id, base)
+        # Recompute locally on each call, but keep the suffix stable within the day.
+        return prompt + _date_context(datetime.now().astimezone())
 
     def get_tool_specs(self) -> list[dict[str, Any]]:
         return tool_registry.get_openai_tool_specs(self._skill.tool_names)
@@ -39,18 +57,20 @@ class ChatSession:
         self,
         messages: list[dict[str, Any]] | None = None,
         tools: list[dict[str, Any]] | None = None,
+        *,
+        wiki_tail: str = "",
     ) -> Any:
         """异步调用模型"""
         msg_list = messages if messages is not None else self._messages
         tool_list = tools if tools is not None else self.get_tool_specs()
 
         # 构建完整消息列表（包含 system prompt）
-        full_messages = [{"role": "system", "content": self.get_system_prompt()}]
+        full_messages = [{"role": "system", "content": self.get_system_prompt() + wiki_tail}]
         full_messages.extend(self._to_openai_messages(msg_list, self._skill_id))
 
         return await chat_completion(
             messages=full_messages,
-            tools=tool_list if tool_list else None,
+            tools=sorted(tool_list, key=_tool_sort_key) if tool_list else None,
         )
 
     def _to_openai_messages(

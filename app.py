@@ -30,7 +30,8 @@ from routers import tasks as tasks_router
 from routers import rdm_feedback as rdm_feedback_router
 from harness import start_worker, stop_worker
 from routers import events as events_router
-from contextlib import asynccontextmanager
+from rpc_channel import router as rpc_router
+from contextlib import aclosing, asynccontextmanager
 
 def _warmup_rdm_semantic() -> None:
     """后台预热 RDM 端侧语义模型（首次加载要导入 sklearn / 训练，约数秒），避免首条消息卡顿。"""
@@ -57,7 +58,20 @@ async def lifespan(_: FastAPI):
             await asyncio.to_thread(ensure_worker_process)
     except Exception:
         pass
-    cleanup = asyncio.create_task(task_queue.event_bus.cleanup_forever())
+    # MCP 声明式挂载：后台加载单个服务失败不影响主服务
+    try:
+        from mcp_loader import load_mcp_tools
+
+        asyncio.create_task(load_mcp_tools())
+    except Exception:
+        pass
+    # 事件溯源：过期事件先归档到 data/events_archive/ 再删除（保留期默认 7 天）
+    async def _archived_cleanup():
+        import event_sourcing
+
+        event_sourcing.hook_cleanup(task_queue.event_bus)
+
+    cleanup = asyncio.create_task(task_queue.event_bus.cleanup_forever(_archived_cleanup))
     try:
         yield
     finally:
@@ -75,6 +89,7 @@ app.include_router(ga_feedback_router.router)
 app.include_router(tasks_router.router)
 app.include_router(rdm_feedback_router.router)
 app.include_router(events_router.router)
+app.include_router(rpc_router)
 
 
 # 静态文件 - React 构建产物优先，旧版静态文件作为回退
@@ -310,8 +325,9 @@ async def chat(request: Request):
 
     async def stream_generator():
         try:
-            async for chunk_line in chat_service.stream_chat(body, client_ip):
-                yield chunk_line.encode("utf-8")
+            async with aclosing(chat_service.stream_chat(body, client_ip)) as stream:
+                async for chunk_line in stream:
+                    yield chunk_line.encode("utf-8")
         except Exception as e:
             error_chunk = json.dumps(
                 {"type": "error", "error": str(e)},

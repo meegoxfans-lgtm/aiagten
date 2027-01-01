@@ -20,6 +20,7 @@ from pydantic import BaseModel, Field
 
 import broker
 import task_queue
+import wiki_recall
 
 router = APIRouter(prefix="/api/harness", tags=["Personal Agent"])
 
@@ -235,8 +236,17 @@ def _connect() -> sqlite3.Connection:
     output_columns = {row["name"] for row in conn.execute("PRAGMA table_info(harness_proactive_outputs)").fetchall()}
     if "delivered_at" not in output_columns:
         conn.execute("ALTER TABLE harness_proactive_outputs ADD COLUMN delivered_at REAL")
+    try:
+        wiki_recall.ensure_index(conn)
+    except sqlite3.Error:
+        # Missing FTS5/trigram support must not prevent ordinary Harness use.
+        pass
     _SCHEMA_READY_PATH = schema_path
     return conn
+
+
+def recall_chat_wiki(text: str) -> str:
+    return wiki_recall.recall_tail(DB_PATH, text)
 
 
 class EventInput(BaseModel):
@@ -695,7 +705,7 @@ def status() -> dict[str, Any]:
         notifications = conn.execute("SELECT * FROM harness_notifications ORDER BY created_at DESC LIMIT 30").fetchall()
         decisions = conn.execute("SELECT * FROM harness_decisions ORDER BY created_at DESC LIMIT 50").fetchall()
         candidates = conn.execute("SELECT c.*,e.source AS event_source,e.content AS event_content FROM harness_candidates c LEFT JOIN harness_events e ON e.id=c.event_id WHERE c.status='pending' ORDER BY c.created_at DESC LIMIT 50").fetchall()
-        tasks = [_harness_task_view(task) for task in task_queue.list_tasks(kind_prefix="harness:", limit=50)]
+        tasks = [_harness_task_view(task) for task in task_queue.list_tasks(kind_prefixes=["harness:", "rpi:"], limit=50)]
         task_updates = task_queue.recent_events(limit=100, kind_prefix="harness:")
         watch_paths = conn.execute("SELECT * FROM harness_watch_paths ORDER BY created_at DESC").fetchall()
         digest_pending = conn.execute("SELECT COUNT(*) FROM harness_digest_pool WHERE flushed_at IS NULL").fetchone()[0]
@@ -993,6 +1003,71 @@ def search_memories(q: str = Query(min_length=1, max_length=300)) -> dict[str, A
         return {"memories": _dicts(rows)}
 
 
+# ─── Turn 内生命周期钩子 ────────────────────────────────
+
+@router.get("/hooks")
+def list_turn_hooks() -> dict[str, Any]:
+    """Turn 内钩子清单与开关（before_tool_call / after_tool_call / after_file_edit / on_turn_complete）。"""
+    import turn_hooks
+
+    return {"hooks": turn_hooks.list_hooks()}
+
+
+# ─── 事件溯源：回放 / 回滚 / 训练燃料 ────────────────
+
+@router.get("/events/replay")
+def replay_events(after: int = 0, event_types: str = "",
+                  entity_id: str = "", limit: int = 200) -> dict[str, Any]:
+    """按 seq 回放事件流（时光倒流进度条；event_types 逗号分隔过滤训练燃料）。"""
+    import event_sourcing
+
+    types = [t.strip() for t in event_types.split(",") if t.strip()] or None
+    with _connect() as conn:
+        events = event_sourcing.replay(conn, after_seq=after, event_types=types,
+                                       entity_id=entity_id or None, limit=limit)
+    return {"events": events, "count": len(events)}
+
+
+@router.post("/events/undo/{seq}")
+def undo_events(seq: int) -> dict[str, Any]:
+    """时光倒流：撤销 seq 之后所有有补偿器的领域事件（与投影同一事务）。"""
+    import event_sourcing
+
+    with _connect() as conn:
+        result = event_sourcing.undo_after(conn, seq)
+    return result
+
+
+@router.get("/events/history/{entity_id}")
+def get_entity_history(entity_id: str) -> dict[str, Any]:
+    """按 entity_id 一键回放完整时间轴轨迹（含 before/after 快照 + 耗时）。"""
+    import event_sourcing
+
+    return event_sourcing.domain_events.replay_entity_timeline(entity_id)
+
+
+@router.post("/events/history/{entity_id}/revert")
+def revert_entity_history(entity_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+    """一键撤回误操作或时光倒流至指定 seq 节点（不传 target_seq 则撤回上一步）。"""
+    import event_sourcing
+
+    target_seq = payload.get("target_seq")
+    try:
+        return event_sourcing.domain_events.revert_to_seq(entity_id, target_seq=target_seq)
+    except ValueError as exc:
+        raise HTTPException(404, str(exc))
+
+
+@router.post("/hooks/{hook_id}")
+def set_turn_hook(hook_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+    """开关某个 Turn 内钩子（立即生效，mtime 热重载）。"""
+    import turn_hooks
+
+    if not turn_hooks.set_enabled(hook_id, bool(payload.get("enabled", True))):
+        raise HTTPException(404, f"未知钩子: {hook_id}")
+    return {"ok": True, "hook": hook_id, "enabled": bool(payload.get("enabled", True))}
+
+
 _LEGACY_TASK_STATUS = {
     "PENDING": "queued",
     "RUNNING": "running",
@@ -1188,7 +1263,43 @@ def decide_candidate(candidate_id: str, payload: CandidateDecision) -> dict[str,
             memory_id = str(uuid.uuid4())
             conn.execute("INSERT INTO memory_entries(id,kind,title,summary,details,source,source_event_id,confirmed,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
                          (memory_id, candidate["kind"], title, summary, details, "用户确认的事件候选", candidate["event_id"], 1, now, now))
+            # 事件溯源：先追加不可变事件，与 Read Model 更新同一事务（原子一致）
+            import event_sourcing
+
+            event_sourcing.record(conn, "wiki_memory_confirmed", memory_id,
+                                  {"memory_id": memory_id, "title": title, "kind": candidate["kind"],
+                                   "summary": summary, "source_event_id": candidate["event_id"],
+                                   "source_candidate": candidate_id}, topic="harness")
+            # 长期审计时间轴埋点（before/after 快照）
+            try:
+                event_sourcing.domain_events.append_event(
+                    entity_type="wiki_memory", entity_id=memory_id, event_type="confirmed",
+                    before_state={"status": "pending", "candidate_id": candidate_id},
+                    after_state={"id": memory_id, "kind": candidate["kind"], "title": title,
+                                 "summary": summary, "confirmed": 1},
+                    actor="user", note="用户确认候选写入 Wiki",
+                )
+            except Exception:
+                pass
             output = {"type": "memory", "id": memory_id}
+        if candidate["kind"] == "followup":
+            # 事件溯源：followup 事项创建同样先事件后投影
+            import event_sourcing
+
+            event_sourcing.record(conn, "followup_item_created", output["id"],
+                                  {"item_id": output["id"], "title": title, "due_at": due_at,
+                                   "source_candidate": candidate_id}, topic="harness")
+            # 长期审计时间轴埋点
+            try:
+                event_sourcing.domain_events.append_event(
+                    entity_type="followup", entity_id=output["id"], event_type="created",
+                    before_state={"status": "pending", "candidate_id": candidate_id},
+                    after_state={"id": output["id"], "title": title, "status": "open",
+                                 "due_at": due_at},
+                    actor="user", note="用户确认 followup 候选",
+                )
+            except Exception:
+                pass
         conn.execute("UPDATE harness_candidates SET status='confirmed' WHERE id=?", (candidate_id,))
         return {"ok": True, "decision": "confirm", **output}
 
@@ -1220,8 +1331,8 @@ def update_item(item_id: str, payload: FollowupPatch) -> dict[str, Any]:
 
 
 def _use_summary_model(events: list[dict[str, Any]]) -> bool:
-    # Even a mixed urgent batch must stay local if it contains private Feishu text.
-    return (not any(e["source"] == "feishu" for e in events)
+    # Desktop and private Feishu sources stay local, including mixed urgent batches.
+    return (not any(e["source"] in {"feishu", "desktop_clipboard", "local_log", "desktop_cli"} for e in events)
             and os.getenv("HARNESS_USE_LLM", "0") == "1" and bool(os.getenv("DEEPSEEK_API_KEY")))
 
 
@@ -1313,9 +1424,9 @@ async def run_daily_rule_learning(now: float | None = None) -> dict[str, Any]:
     with _connect() as conn:
         outputs = conn.execute("""SELECT p.* FROM harness_proactive_outputs p
             WHERE p.reviewed_at IS NOT NULL AND NOT EXISTS (
-                SELECT 1 FROM harness_events e WHERE e.id=p.event_id AND e.source='feishu'
+                SELECT 1 FROM harness_events e WHERE e.id=p.event_id AND e.source IN ('feishu','desktop_clipboard','local_log','desktop_cli')
             ) AND NOT EXISTS (
-                SELECT 1 FROM harness_digest_pool d WHERE d.digest_id=p.id AND d.source='feishu'
+                SELECT 1 FROM harness_digest_pool d WHERE d.digest_id=p.id AND d.source IN ('feishu','desktop_clipboard','local_log','desktop_cli')
             ) ORDER BY p.reviewed_at,p.id""").fetchall()
         if not outputs:
             return {"status": "no_feedback", "exchangeCount": 0}

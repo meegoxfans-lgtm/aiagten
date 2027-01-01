@@ -176,6 +176,17 @@ const Header: React.FC<Props> = ({ mode, onSetMode, hasMessages, onRegenerate, v
                         >{tab.label}</button>
                     ))}
                 </div>
+                {/* RPI 工程任务页（静态 harness.html：新标签页打开） */}
+                <a
+                    className="action-btn flex shrink-0 items-center gap-1 rounded-md px-2.5 py-1.5 text-xs"
+                    href="/harness"
+                    target="_blank"
+                    rel="noopener"
+                    title="RPI 工程任务：Research → Plan → Implement 后台长任务（新标签页打开）"
+                >
+                    <svg className="h-3.5 w-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M13 10V3L4 14h7v7l9-11h-7z" /></svg>
+                    <span className="hidden sm:inline">RPI</span>
+                </a>
                 {view === 'chat' && (
                     <div className="mode-selector flex shrink-0 overflow-hidden rounded-md">
                         <button

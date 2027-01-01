@@ -1,9 +1,12 @@
 """流式生命周期管理 - NDJSON 流"""
 
+import asyncio
 import json
 import time
 import uuid
 from typing import Any, AsyncIterator, Callable, Awaitable
+
+from anyio import CancelScope
 
 from .protocol import (
     create_start_chunk,
@@ -88,33 +91,49 @@ async def create_ndjson_stream(
     usage_provider: 可选的 token 用量提供者。若返回非空，会在 done chunk
     之前插入一个 usage chunk（覆盖所有正常/回退结束路径）。
     """
-    writer = StreamWriter()
-    try:
-        await on_start(writer)
-    except Exception as err:
-        error_msg = str(err) if str(err) else "未知错误"
-        writer.write_chunk({"type": "error", "error": error_msg})
-    finally:
-        writer.close()
+    queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
 
-    chunks = writer.get_chunks()
+    class LiveWriter(StreamWriter):
+        def __init__(self) -> None:
+            super().__init__()
+            self.done: dict[str, Any] | None = None
 
-    # 在 done 之前注入 usage（_done 未发出时追加到末尾）
-    if usage_provider is not None:
-        try:
-            usage = usage_provider()
-        except Exception:
-            usage = None
-        if usage:
-            usage_chunk = create_usage_chunk(usage)
-            done_idx = next(
-                (i for i, c in enumerate(chunks) if c.get("type") == "done"),
-                None,
-            )
-            if done_idx is None:
-                chunks.append(usage_chunk)
+        def write_chunk(self, chunk: dict[str, Any]) -> None:
+            if chunk.get("type") == "done":
+                self.done = chunk
             else:
-                chunks.insert(done_idx, usage_chunk)
+                queue.put_nowait(chunk)
 
-    for chunk in chunks:
-        yield json.dumps(chunk, ensure_ascii=False) + "\n"
+    writer = LiveWriter()
+
+    async def produce() -> None:
+        try:
+            await on_start(writer)
+        except Exception as err:
+            writer.write_chunk(create_error_chunk(str(err) or "未知错误"))
+        finally:
+            writer.close()
+            # 在生产任务内读取用量，保留模型调用的上下文变量。
+            if usage_provider is not None:
+                try:
+                    usage = usage_provider()
+                    if usage:
+                        queue.put_nowait(create_usage_chunk(usage))
+                except Exception:
+                    pass
+            if writer.done is not None:
+                queue.put_nowait(writer.done)
+            queue.put_nowait(None)
+
+    producer = asyncio.create_task(produce())
+    try:
+        while (chunk := await queue.get()) is not None:
+            yield json.dumps(chunk, ensure_ascii=False) + "\n"
+    finally:
+        # 客户端断开后停止旧轮，避免旧轮继续消耗模型并取走挂起任务。
+        if not producer.done():
+            producer.cancel()
+        # Starlette cancels its AnyIO scope on disconnect. Shield this wait so
+        # it cannot cancel the producer a second time during SQLite cleanup.
+        with CancelScope(shield=True):
+            await asyncio.gather(producer, return_exceptions=True)

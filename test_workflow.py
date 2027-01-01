@@ -6,6 +6,8 @@ import json
 import os
 import tempfile
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
 
 import workflow_ga
 import workflow_store
@@ -81,6 +83,64 @@ async def run() -> int:
     token_result = await execute_workflow(token_flow, runner=costly)
     expect("token hard cap stops downstream work", token_result["truncated"] and token_result["nodes"][1]["status"] == "truncated")
 
+    from workflow_engine import _estimate_input, budgeted_model_call
+    msgs = [{'role': 'user', 'content': '测试输入'}]
+    estimate = _estimate_input(msgs, [])
+    caps = []
+    async def bounded_runner(node, context):
+        async def send(cap, bounded):
+            caps.append((cap, bounded))
+            await asyncio.sleep(.01)
+            return SimpleNamespace(usage=SimpleNamespace(prompt_tokens=estimate, completion_tokens=cap))
+        await budgeted_model_call(send, msgs, [], 20)
+        return NodeResult('ok')
+
+    parallel = {'max_total_tokens': estimate + 8, 'nodes': [{'id': key, 'type': 'agent', 'max_retries': 2} for key in ('first', 'second')]}
+    result = await execute_workflow(parallel, runner=bounded_runner)
+    expect('only one parallel request fits and output is capped', caps == [(8, True)] and result['total_tokens'] == estimate + 8
+           and result['budget_exhausted'] and result['nodes'][1]['status'] == 'truncated' and result['nodes'][1]['attempts'] == 1)
+
+    caps.clear()
+    async def cheap_runner(node, context):
+        async def send(cap, bounded):
+            caps.append(cap)
+            await asyncio.sleep(.01)
+            return SimpleNamespace(usage=SimpleNamespace(prompt_tokens=4, completion_tokens=1))
+        await budgeted_model_call(send, msgs, [], 20)
+        return NodeResult('ok')
+    result = await execute_workflow(parallel, runner=cheap_runner)
+    expect('unused allowance is released for waiting nodes', caps == [8, 3] and result['total_tokens'] == 10 and result['status'] == 'completed')
+
+    caps.clear()
+    async def failing_runner(node, context):
+        async def send(cap, bounded):
+            caps.append(cap)
+            raise TimeoutError('provider timeout')
+        await budgeted_model_call(send, msgs, [], 20)
+    result = await execute_workflow({**parallel, 'nodes': parallel['nodes'][:1]}, runner=failing_runner)
+    expect('timeout is reserved and retry must pass the budget again', caps == [8] and result['unconfirmed_tokens'] == estimate + 8
+           and result['total_tokens'] == 0 and result['budget_exhausted'])
+
+    async def continuation_runner(node, context):
+        await cheap_runner(node, context)
+        async def unexpected(*args):
+            raise AssertionError('oversized continuation reached provider')
+        await budgeted_model_call(unexpected, msgs + [{'role': 'tool', 'content': 'x' * 1000}], [], 20)
+    result = await execute_workflow({**parallel, 'nodes': parallel['nodes'][:1]}, runner=continuation_runner)
+    expect('oversized tool continuation stops and retains earlier usage', result['budget_exhausted'] and result['total_tokens'] == 5)
+
+    import deepseek
+    provider = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=AsyncMock(return_value=SimpleNamespace(usage=None)))))
+    client = SimpleNamespace(with_options=lambda **kw: provider if kw == {'max_retries': 0} else None)
+    async def live_path_runner(node, context):
+        await deepseek.chat_completion(msgs, max_tokens=20)
+        return NodeResult('ok')
+    with patch.object(deepseek, 'get_deepseek_client', return_value=client), patch.object(deepseek, '_ModelGate', return_value=AsyncMock()):
+        result = await execute_workflow({**parallel, 'nodes': parallel['nodes'][:1]}, runner=live_path_runner)
+    request = provider.chat.completions.create
+    expect('provider receives output cap, retries disabled, missing usage held', request.await_count == 1
+           and request.await_args.kwargs['max_tokens'] == 8 and result['unconfirmed_tokens'] == estimate + 8)
+
     a = workflow_ga.Individual({"nodes": [{"id": "a", "type": "transform"}]}, {"accuracy": .9, "average_cost": .4, "node_complexity": 1}, (.9, .6, .7), True)
     b = workflow_ga.Individual({"nodes": [{"id": "b", "type": "transform"}]}, {"accuracy": .85, "average_cost": .3, "node_complexity": 1}, (.85, .7, .8), True)
     c = workflow_ga.Individual({"nodes": [{"id": "c", "type": "transform"}]}, {"accuracy": .7, "average_cost": .1, "node_complexity": 1}, (.7, .9, .9), False)
@@ -139,6 +199,13 @@ async def run() -> int:
         lifecycle = chat_orchestrator.StreamLifecycle(FakeWriter())
         handled = await chat_orchestrator._try_workflow_entry(FakeSession(), lifecycle, {"workflowProfile": "balanced"})
         expect("workflow route runs loaded profile and emits completion", handled and any("workflow executed" in str(value) for value in chunks))
+
+        chunks.clear()
+        with patch('workflow_engine.execute_workflow', new=AsyncMock(return_value={'status': 'failed', 'budget_exhausted': True})), \
+                patch.object(chat_orchestrator, '_fallback_to_direct_answer', new=AsyncMock()) as fallback:
+            handled = await chat_orchestrator._try_workflow_entry(FakeSession(), chat_orchestrator.StreamLifecycle(FakeWriter()), {'workflowProfile': 'balanced'})
+        expect('budget exhaustion never calls the fallback model', handled and not fallback.await_count
+               and any('未启动额外模型调用' in str(value) for value in chunks))
 
     print(f"结果: {passed}/{total} 通过")
     return 0 if passed == total else 1

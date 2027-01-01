@@ -7,6 +7,7 @@ from .unit_convert import register as register_unit_convert
 from .get_location import register as register_get_location
 from .get_weather import register as register_get_weather
 from .web_browse import register as register_web_browse
+from .web_search import register as register_web_search
 from .local_text_read import register as register_local_text_read
 from .list_files import register as register_list_files
 from .drawcast import register as register_drawcast
@@ -26,11 +27,19 @@ def register_all_tools():
     register_get_location()
     register_get_weather()
     register_web_browse()
+    register_web_search()
     register_local_text_read()
     register_list_files()
     register_drawcast()
     register_harness_control()
 
+    # 飞书普通问答只使用只读工具，不暴露本地文件或状态修改。
+    skill_registry.register(SkillMeta(
+        id="feishu-chat", name="飞书问答", description="本人私聊的文字问答",
+        system_prompt="你是飞书私聊问答助手。用简洁的纯文本回答；不确定时说明，不声称执行过操作。",
+        tool_names=["calculator", "datetime", "unit_convert", "get_weather", "web_search"],
+        output_policy="concise-utility", result_policy="tool-first",
+    ))
     # 注册技能
     skill_registry.register(SkillMeta(
         id="utility-skill",
@@ -42,7 +51,7 @@ def register_all_tools():
             "当用户要求调整提醒规则、免打扰、静默、汇总策略或重点关注内容时，"
             "调用 harness_rule 或 harness_focus 立即生效，不要只口头承诺。"
         ),
-        tool_names=["calculator", "datetime", "unit_convert", "get_location", "get_weather", "harness_rule", "harness_focus"],
+        tool_names=["calculator", "datetime", "unit_convert", "get_location", "get_weather", "harness_rule", "harness_focus", "web_search"],
         output_policy="concise-utility",
         result_policy="tool-first",
         routing_hints=["计算", "时间", "换算", "天气", "位置", "提醒", "规则", "关注"],
@@ -60,7 +69,7 @@ def register_all_tools():
             "遇到 http/https 链接或网址时，必须先使用 web_browse 工具抓取网页内容再回答；"
             "对于需要查看本地文件内容的请求，请使用相应工具。"
         ),
-        tool_names=["local-text-read", "list_files", "web_browse", "get_weather", "get_location"],
+        tool_names=["local-text-read", "list_files", "web_browse", "web_search", "get_weather", "get_location"],
         output_policy="detailed-explanation",
         result_policy="summary-first",
         routing_hints=["文件", "读取", "浏览", "查看", "内容"],

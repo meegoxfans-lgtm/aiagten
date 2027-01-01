@@ -195,6 +195,10 @@ const VoiceChat: React.FC<VoiceChatProps> = ({ sessionId }) => {
     const messagesEndRef = useRef<HTMLDivElement | null>(null)
     const sendMsgRef = useRef<(text: string) => void>(() => {})
     const abortRef = useRef<AbortController | null>(null)  // 中止流式请求
+    // 插话: 记录当前流已生成的部分回复 (中断时不丢)
+    const partialReplyRef = useRef('')
+    // 插话: 流代际 token — 旧流的回调发现自己过期就整段跳过, 不误清新流状态
+    const streamSeqRef = useRef(0)
 
     // ─── 音量：落到那一个 <audio> 元素上，并且记住 ───
     useEffect(() => {
@@ -328,6 +332,27 @@ const VoiceChat: React.FC<VoiceChatProps> = ({ sessionId }) => {
         // 本地已经有这一轮了 → 之后别再用库里的历史覆盖
         sentInSessionRef.current = true
 
+        // ── 插话: 生成中发送新消息 → 中断当前流, 部分回复保留 ──
+        let interruptPayload: Record<string, unknown> | undefined
+        if (thinking) {
+            if (abortRef.current) { abortRef.current.abort(); abortRef.current = null }
+            const partial = partialReplyRef.current.trim()
+            // 当前 assistant 气泡定格为"部分回复"
+            setMessages(prev => prev.map((m, i) =>
+                i === prev.length - 1
+                    ? { ...m, loading: false, content: m.content || partial || m.content }
+                    : m
+            ))
+            const lastUser = [...messages].reverse().find(m => m.role === 'user')
+            interruptPayload = {
+                interruptPartialAssistant: partial,
+                interruptUserMessage: lastUser ? lastUser.content : '',
+            }
+            partialReplyRef.current = ''
+        }
+
+        const mySeq = ++streamSeqRef.current
+
         const now = new Date().toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })
         const userMsg: ChatMsg = { role: 'user', content: text, timestamp: now }
         setMessages(prev => [...prev, userMsg])
@@ -367,11 +392,15 @@ const VoiceChat: React.FC<VoiceChatProps> = ({ sessionId }) => {
                 sessionId: voiceSessionId,
                 skill: 'utility-skill',
             }
+            if (interruptPayload) Object.assign(requestBody, interruptPayload)
             if (convId) {
                 requestBody.conversationId = convId
             } else if (shouldCreate) {
                 requestBody.createConversation = true
             }
+
+            // 新一轮开始, 清空部分回复缓冲 (插话分支已取走旧值)
+            partialReplyRef.current = ''
 
             // 创建 AbortController 以支持中途停止
             const controller = new AbortController()
@@ -410,6 +439,7 @@ const VoiceChat: React.FC<VoiceChatProps> = ({ sessionId }) => {
                         const data = JSON.parse(line)
                         if (data.type === 'text' && data.content) {
                             reply.text(data.content)
+                            partialReplyRef.current += data.content
                             const shown = reply.live()
                             setMessages(prev => prev.map((m, i) =>
                                 i === prev.length - 1
@@ -443,6 +473,9 @@ const VoiceChat: React.FC<VoiceChatProps> = ({ sessionId }) => {
                 }
             }
 
+            // 过期流 (已被插话取代) — 整段跳过, 不清理新流状态
+            if (mySeq !== streamSeqRef.current) return
+
             // 完成 — 清理 abortRef
             abortRef.current = null
             setThinking(false)
@@ -452,6 +485,8 @@ const VoiceChat: React.FC<VoiceChatProps> = ({ sessionId }) => {
                 synthesize(spoken)
             }
         } catch (e) {
+            // 过期流 (已被插话取代) — 整段跳过
+            if (mySeq !== streamSeqRef.current) return
             abortRef.current = null
             setThinking(false)
             // 用户主动中止 — 不显示错误
@@ -469,7 +504,7 @@ const VoiceChat: React.FC<VoiceChatProps> = ({ sessionId }) => {
                 ))
             }
         }
-    }, [autoSpeak, voice, rate, voiceSessionId, voiceConversationId])
+    }, [autoSpeak, voice, rate, voiceSessionId, voiceConversationId, thinking, messages])
 
     // 保持 ref 始终指向最新的 sendMsg（避免闭包陷阱）
     // ⚠️ 必须放在 sendMsg 定义之后，否则 const TDZ 报错

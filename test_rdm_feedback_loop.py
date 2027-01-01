@@ -5,6 +5,9 @@ import json
 import os
 import tempfile
 from pathlib import Path
+from unittest.mock import patch
+
+import rdm
 
 import rdm_ga
 import rdm_improve
@@ -21,6 +24,29 @@ def main() -> int:
         ok = bool(condition)
         passed += int(ok)
         print(f"  [{'PASS' if ok else 'FAIL'}] {name}")
+
+    weather = {"id": "test-weather", "text": "北京天气", "expect": "get_weather",
+               "check": {"kind": "weather", "city": "北京"}}
+    complex_case = {"id": "test-complex", "text": "查北京天气，顺便写诗", "expect": "__llm__"}
+    correct = rdm.Decision(choice="get_weather", confidence=1, reason="test", args={"city": "北京"})
+    wrong_city = rdm.Decision(choice="get_weather", confidence=1, reason="test", args={"city": "上海"})
+    wrong_tool = rdm.Decision(choice="datetime", confidence=1, reason="test")
+    llm = rdm.Decision(choice="__llm__", confidence=0, reason="test", escalated=True)
+    expect("复杂请求被截胡：扣 10", rdm_ga.score_case(complex_case, correct) == ("false_takeover", 10))
+    expect("选错工具或抽错参数：都只扣一次 10", all(rdm_ga.score_case(weather, d) == ("false_takeover", 10)
+                                                   for d in (wrong_city, wrong_tool)))
+    expect("漏接管扣 1；正确接管或升级不扣", rdm_ga.score_case(weather, llm) == ("missed_takeover", 1)
+           and rdm_ga.score_case(weather, correct) == rdm_ga.score_case(complex_case, llm) == ("correct", 0))
+
+    cases = [complex_case, *[{**weather, "id": f"test-{i}"} for i in range(9)]]
+    base = rdm_ga.base_genome()
+    with patch.object(rdm_ga, "shaped_score", return_value=1), patch.object(rdm, "decide", side_effect=[correct] * 10):
+        aggressive, aggressive_acc = rdm_ga.fitness_of(base, cases)
+    with (patch.object(rdm_ga, "shaped_score", return_value=0),
+          patch.object(rdm_ga, "added_patterns", return_value=[("test", "test")] * 200),
+          patch.object(rdm, "decide", side_effect=[llm] * 10)):
+        cautious, cautious_acc = rdm_ga.fitness_of(base, cases)
+    expect("即使原始准确率更低，9 个漏接管优于 1 个误接管", cautious > aggressive and cautious_acc < aggressive_acc)
 
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)

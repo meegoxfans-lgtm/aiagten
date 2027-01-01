@@ -263,6 +263,13 @@ async def _drawcast_render_handler(ctx: TaskContext) -> dict[str, Any]:
     return result
 
 
+async def _rpi_execute_handler(ctx: TaskContext) -> dict[str, Any]:
+    """RPI（Research → Plan → Implement）长任务：检查点断点续跑 + 跨进程人工审批挂起。"""
+    from rpi_worker_task import execute_rpi_background_task
+
+    return await execute_rpi_background_task(ctx)
+
+
 def _load_builtin_handlers() -> None:
     if not _HANDLERS:
         register_handler("harness:memory_summary", _harness_task_handler)
@@ -272,6 +279,7 @@ def _load_builtin_handlers() -> None:
         register_handler("perception:transcribe", _transcribe_audio_handler)
         register_handler("drawcast:prepare", _drawcast_prepare_handler)
         register_handler("drawcast:render", _drawcast_render_handler)
+        register_handler("rpi:execute", _rpi_execute_handler)
 
 
 # ─── 执行单个任务 ────────────────────────────────────────────────────
@@ -307,6 +315,10 @@ async def execute_task(task: dict[str, Any], worker_id: str) -> dict[str, Any]:
         if task_queue.is_cancelling(task_id):
             task_queue.mark_cancelled(task_id, worker_id, "已停止")
             return {"id": task_id, "status": task_queue.STATUS_CANCELLED}
+        # RPI 审批挂起：handler 返回 _suspend_status 标记时不标记 COMPLETED
+        if isinstance(result, dict) and result.get("_suspend_status") == task_queue.STATUS_WAITING_APPROVAL:
+            task_queue.set_waiting_approval(task_id, worker_id, result)
+            return {"id": task_id, "status": task_queue.STATUS_WAITING_APPROVAL}
         if not isinstance(result, dict):
             result = {"text": str(result)}
         ok = task_queue.complete(task_id, worker_id, result)

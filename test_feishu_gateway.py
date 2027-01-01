@@ -15,10 +15,11 @@ import task_queue as tq
 NOW = 1_800_000_000
 
 
-def event(text, message_id="om_test", *, owner="ou_owner", chat="oc_dm", app="cli_test", chat_type="p2p", kind="text", sender="user", age=0):
+def event(text, message_id="om_test", *, owner="ou_owner", chat="oc_dm", app="cli_test", chat_type="p2p", kind="text", sender="user", age=0, mentions=()):
     return NS(header=NS(app_id=app), event=NS(sender=NS(sender_type=sender, sender_id=NS(open_id=owner)),
               message=NS(chat_type=chat_type, message_type=kind, chat_id=chat, message_id=message_id,
-                         create_time=str((NOW - age) * 1000), content=json.dumps({"text": text}))))
+                         create_time=str((NOW - age) * 1000), content=json.dumps({"text": text}),
+                         mentions=mentions)))
 
 
 class GatewayTests(unittest.TestCase):
@@ -279,6 +280,103 @@ class GatewayTests(unittest.TestCase):
         self.assertFalse(any("sensitive stack trace" in r[1] for r in self.replies))
 
 
+    def test_question_routes_only_owner_text_and_keeps_commands(self):
+        from contextlib import closing
+        from unittest.mock import AsyncMock
+
+        self.gateway = fg.Gateway("cli_test", "ou_owner", chat_enabled=True)
+        self.assertFalse(self.accept("普通问题", owner="ou_other"))
+        self.assertFalse(self.accept("普通问题", chat_type="group"))
+        self.assertFalse(self.accept("普通问题", kind="image"))
+        self.assertTrue(self.accept("普通问题"))
+        self.assertFalse(self.accept("普通问题"))
+        self.assertTrue(self.accept("追问", "om_next"))
+        self.assertTrue(self.accept("另一私聊", "om_other", chat="oc_other"))
+        self.assertTrue(self.accept("超过上限", "om_full"))
+        self.assertTrue(self.accept("帮助", "om_help"))
+        self.drain()
+        self.assertEqual([r[0] for r in self.replies], ["om_full", "om_help"])
+        self.assertIn(fg.HELP, self.replies[1][1])
+        with patch.object(fg, "request_chat", new=AsyncMock(side_effect=["回答一", "回答二", "回答三"])) as chat:
+            self.assertTrue(self.gateway.question_once(now=NOW))
+            self.assertTrue(self.gateway.question_once(now=NOW+1))
+            self.assertTrue(self.gateway.question_once(now=NOW+2))
+            self.assertFalse(self.gateway.question_once(now=NOW+3))
+        calls = chat.await_args_list
+        self.assertEqual([c.args[0] for c in calls], ["普通问题", "追问", "另一私聊"])
+        self.assertTrue(calls[0].args[1].startswith("feishu-chat:"))
+        self.assertEqual(calls[0].args[1], calls[1].args[1])
+        self.assertNotEqual(calls[1].args[1], calls[2].args[1])
+        self.drain(NOW + 3)
+        self.assertEqual([r[1] for r in self.replies[2:]], ["回答一", "回答二", "回答三"])
+        with closing(tq._connect()) as conn:
+            self.assertEqual(conn.execute("SELECT count(*) FROM feishu_dm_imports").fetchone()[0], 0)
+            self.assertEqual(conn.execute("SELECT count(*) FROM feishu_dm_questions WHERE finished=1 AND content='' ").fetchone()[0], 3)
+        with self.assertRaises(ValueError):
+            fg.Gateway("cli_test", "ou_owner", chat_enabled=True, import_enabled=True)
+
+    def test_question_timeout_and_expired_lease_do_not_replay(self):
+        from unittest.mock import AsyncMock
+
+        self.gateway = fg.Gateway("cli_test", "ou_owner", chat_enabled=True)
+        self.accept("中断的请求")
+        self.accept("超时的请求", "om_next")
+        self.gateway.store.lease_question(NOW)
+        self.assertFalse(self.gateway.question_once(now=NOW + 119))
+        with patch.object(fg, "request_chat", new=AsyncMock(side_effect=TimeoutError)) as chat:
+            self.assertTrue(self.gateway.question_once(now=NOW + 120))
+            chat.assert_not_called()
+            self.assertTrue(self.gateway.question_once(now=NOW + 121))
+            chat.assert_awaited_once()
+        self.drain(NOW + 122)
+        self.assertIn("中断", self.replies[0][1])
+        self.assertIn("超时", self.replies[1][1])
+
+
+class ChatBridgeTests(unittest.IsolatedAsyncioTestCase):
+    async def test_text_done_required_and_internal_events_are_not_forwarded(self):
+        import httpx
+
+        real_client = httpx.AsyncClient
+        for lines, expected in [
+            ('{"type":"start"}\n{"type":"reasoning","content":"hidden"}\n{"type":"text","content":"42"}\n{"type":"done"}\n', "42"),
+            ('{"type":"text","content":"partial"}\n', None),
+            ('{"type":"start"}\n{"type":"done"}\n', None),
+            ('{"type":"text","content":"partial"}\n{"type":"error"}\n{"type":"done"}\n', None),
+        ]:
+            def handle(request):
+                self.assertEqual(str(request.url), "http://127.0.0.1:8000/api/chat")
+                self.assertEqual(json.loads(request.content), {"skill": "feishu-chat", "sessionId": "feishu-chat:test",
+                                                             "messages": [{"role": "user", "content": "test"}]})
+                return httpx.Response(200, headers={"content-type": "application/x-ndjson"}, text=lines)
+
+            with patch.object(httpx, "AsyncClient", side_effect=lambda **kw: real_client(transport=httpx.MockTransport(handle), **kw)):
+                if expected is None:
+                    with self.assertRaises((RuntimeError, ValueError)):
+                        await fg.request_chat("test", "feishu-chat:test")
+                else:
+                    self.assertEqual(await fg.request_chat("test", "feishu-chat:test"), expected)
+
+    async def test_feishu_profile_does_not_upgrade_or_enter_agents(self):
+        import chat_orchestrator as co
+        import tools  # noqa: F401 - initialize the production skill registry
+        from chat_service import resolve_skill
+        from skill_registry import skill_registry
+        from unittest.mock import AsyncMock, Mock
+        self.assertEqual(resolve_skill("feishu-chat", "查看 README.md https://example.com"), "feishu-chat")
+        self.assertEqual(set(skill_registry.get("feishu-chat").tool_names),
+                         {"calculator", "datetime", "unit_convert", "get_weather", "web_search"})
+        session = Mock()
+        session.get_skill_id.return_value = "feishu-chat"
+        with patch.object(co, "_try_agent_entry", new=AsyncMock()) as agent, \
+             patch.object(co, "_try_workflow_entry", new=AsyncMock()) as workflow, \
+             patch.object(co, "_do_orchestrate", new=AsyncMock()) as chat:
+            await co.orchestrate_chat(session, Mock(), {})
+        agent.assert_not_called()
+        workflow.assert_not_called()
+        chat.assert_awaited_once()
+
+
 class GatewayLoopTests(unittest.TestCase):
     def test_blocked_reply_does_not_block_import(self):
         reply_started, release_reply, imported = (threading.Event() for _ in range(3))
@@ -300,7 +398,7 @@ class GatewayLoopTests(unittest.TestCase):
             pending.set()
             return True
 
-        loops = fg.GatewayLoops(NS(import_enabled=True, deliver_once=send_once, import_once=import_once, accept=accept), lambda *_: None)
+        loops = fg.GatewayLoops(NS(chat_enabled=False, import_enabled=True, deliver_once=send_once, import_once=import_once, accept=accept), lambda *_: None)
         loops.start()
         try:
             self.assertTrue(reply_started.wait(3))
@@ -313,7 +411,7 @@ class GatewayLoopTests(unittest.TestCase):
         self.assertTrue(all(not thread.is_alive() for thread in loops.threads))
 
     def test_sync_off_never_starts_ingestion(self):
-        gateway = NS(import_enabled=False, deliver_once=lambda _: False, accept=lambda _: False)
+        gateway = NS(chat_enabled=False, import_enabled=False, deliver_once=lambda _: False, accept=lambda _: False)
         loops = fg.GatewayLoops(gateway, lambda *_: None)
         self.assertEqual(len(loops.threads), 1)
         loops.start()
@@ -322,6 +420,103 @@ class GatewayLoopTests(unittest.TestCase):
         finally:
             loops.close()
         self.assertFalse(loops.threads[0].is_alive())
+
+
+BOT_OPEN_ID = "ou_bot"
+GROUP_CHAT = "oc_group1"
+GROUP_CONFIG = fg.GroupConfig(frozenset({GROUP_CHAT}), frozenset({"ou_member1", "ou_member2"}), BOT_OPEN_ID)
+
+
+def group_mention(key="@_user_1", open_id=BOT_OPEN_ID):
+    return {"key": key, "id": {"open_id": open_id}}
+
+
+class GroupGatewayTests(unittest.TestCase):
+    def setUp(self):
+        tmp = self.enterContext(tempfile.TemporaryDirectory(ignore_cleanup_errors=True))
+        self.enterContext(patch.object(tq, "DB_PATH", str(Path(tmp) / "test.sqlite3")))
+        self.gateway = fg.Gateway("cli_test", "ou_owner", chat_enabled=True, group_config=GROUP_CONFIG)
+        self.replies = []
+
+    def accept(self, text, msg="om_group", **kwargs):
+        base = dict(chat_type="group", chat=GROUP_CHAT, owner="ou_member1", mentions=[group_mention()])
+        base.update(kwargs)
+        return self.gateway.accept(event(text, msg, **base), now=NOW)
+
+    def drain(self, now=NOW):
+        while self.gateway.deliver_once(lambda *args: self.replies.append(args), now=now):
+            pass
+
+    def test_group_requires_whitelist_mention_and_allowed_sender(self):
+        disabled = fg.Gateway("cli_test", "ou_owner", chat_enabled=True)
+        self.assertFalse(disabled.accept(event("@_user_1 你好", "om_off", chat_type="group", chat=GROUP_CHAT,
+                                               owner="ou_member1", mentions=[group_mention()]), now=NOW))
+        for params in ({"chat": "oc_other"}, {"owner": "ou_stranger"}, {"mentions": []},
+                       {"mentions": [group_mention(open_id="ou_another_bot")]}, {"kind": "image"},
+                       {"sender": "bot"}, {"age": 901}, {"app": "cli_other"}, {"chat": "invalid"}):
+            with self.subTest(params=params):
+                self.assertFalse(self.accept("@_user_1 你好", "om_bad", **params))
+        self.assertTrue(self.accept("@_user_1 你好", "om_ok"))
+        self.drain()
+        self.assertEqual(self.replies, [])
+
+    def test_group_strips_mentions_and_disables_control_commands(self):
+        from unittest.mock import AsyncMock
+
+        self.assertTrue(self.accept("@_user_1 运行 记忆总结 项目", "om_cmd"))
+        self.assertTrue(self.accept("@_user_1 帮助", "om_help"))
+        self.assertEqual(tq.list_tasks(), [])
+        with patch.object(fg, "request_chat", new=AsyncMock(return_value="群回答")) as chat:
+            self.assertTrue(self.gateway.question_once(now=NOW))
+            self.assertEqual(chat.await_args.args[0], "运行 记忆总结 项目")
+            self.assertTrue(chat.await_args.args[1].startswith("feishu-group-chat:"))
+        self.drain()
+        texts = [r[1] for r in self.replies]
+        self.assertIn('<at user_id="ou_member1"></at> ' + fg.GROUP_HELP, texts)
+        self.assertIn('<at user_id="ou_member1"></at> 群回答', texts)
+
+    def test_group_session_quota_and_receipt_isolation(self):
+        from unittest.mock import AsyncMock
+
+        for i, sender in enumerate(("ou_member1", "ou_member2", "ou_member1")):
+            self.assertTrue(self.accept("@_user_1 问题", f"om_g{i}", owner=sender))
+        self.assertTrue(self.accept("群满额", "om_gfull"))
+        self.assertFalse(self.accept("@_user_1 问题", "om_g0"))
+        self.assertTrue(self.gateway.accept(event("私聊可用", "om_dm"), now=NOW))
+        with patch.object(fg, "request_chat", new=AsyncMock(side_effect=["答1", "答2", "答3", "私聊答"])) as chat:
+            for _ in range(4):
+                self.assertTrue(self.gateway.question_once(now=NOW))
+            self.assertFalse(self.gateway.question_once(now=NOW + 3))
+        group_sessions = [c.args[1] for c in chat.await_args_list[:3]]
+        self.assertEqual(len(set(group_sessions)), 2)
+        self.assertTrue(chat.await_args_list[3].args[1].startswith("feishu-chat:"))
+        self.drain(NOW + 3)
+        replies = {r[0]: r[1] for r in self.replies}
+        self.assertEqual(replies["om_gfull"], '<at user_id="ou_member1"></at> 当前群聊提问较多，请稍后重新发送这条问题。')
+        self.assertIn('<at user_id="ou_member2"></at> 答2', replies.values())
+        self.assertIn("私聊答", replies["om_dm"])
+
+    def test_group_event_diagnostic_logs_only_ids(self):
+        data = event("@_user_1 敏感正文不要记录", "om_diag", chat_type="group", chat=GROUP_CHAT,
+                     owner="ou_member1", mentions=[group_mention()])
+        with self.assertLogs(fg.LOG, level="INFO") as logs:
+            fg.log_group_event(data)
+        line = "\n".join(logs.output)
+        self.assertIn(GROUP_CHAT, line)
+        self.assertIn("ou_member1", line)
+        self.assertIn(BOT_OPEN_ID, line)
+        self.assertNotIn("敏感正文", line)
+        with patch.object(fg.LOG, "info") as info:
+            fg.log_group_event(event("私聊", "om_dm", chat_type="p2p"))
+        info.assert_not_called()
+
+    def test_group_config_validation(self):
+        for args in (("", GROUP_CHAT, "ou_member1"), (BOT_OPEN_ID, "", "ou_member1"),
+                     (BOT_OPEN_ID, GROUP_CHAT, ""), (BOT_OPEN_ID, "invalid", "ou_member1")):
+            with self.subTest(args=args), self.assertRaises(SystemExit):
+                fg._parse_group_config(*args)
+        with self.assertRaises(ValueError):
+            fg.Gateway("cli_test", "ou_owner", group_config=GROUP_CONFIG)
 
 
 if __name__ == "__main__":

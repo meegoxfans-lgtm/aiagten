@@ -7,6 +7,7 @@ import uuid
 from pathlib import Path
 
 from fastapi import APIRouter, HTTPException, Query, UploadFile, File, Form
+from pydantic import BaseModel
 
 import broker
 import task_queue
@@ -53,6 +54,39 @@ async def submit_audio(
             output.write(chunk)
     task_id = await broker.enqueue_task("perception:transcribe", "语音转写并接入 Harness", {"path": str(target), "session_id": session_id[:120]})
     return {"ok": True, "taskId": task_id, "status": "queued", "bytes": size}
+
+
+# ─── RPI（Research → Plan → Implement）长任务 ──────────────────────
+
+
+class RPITaskCreate(BaseModel):
+    goal: str
+    auto_approve: bool = False
+
+
+class RPIApproveReq(BaseModel):
+    approved: bool = True
+    modified_plan: str | None = None
+
+
+@router.post("/rpi")
+async def submit_rpi_task(req: RPITaskCreate) -> dict[str, Any]:
+    """提交后台 RPI（研究→规划→实施）长任务。"""
+    task_id = task_queue.enqueue(
+        "rpi:execute",
+        f"RPI: {req.goal[:40]}",
+        {"goal": req.goal, "auto_approve": req.auto_approve},
+    )
+    return {"ok": True, "taskId": task_id, "status": "PENDING"}
+
+
+@router.post("/{task_id}/approve")
+async def approve_rpi_task(task_id: str, req: RPIApproveReq) -> dict[str, Any]:
+    """审批实施计划（支持用户在审批前微调 plan_doc 文本），唤醒 Worker 执行第 3 阶段。"""
+    ok = task_queue.approve_and_resume(task_id, approved=req.approved, modified_plan=req.modified_plan)
+    if not ok:
+        raise HTTPException(status_code=404, detail="任务不存在或当前不在等待审批状态")
+    return {"ok": True, "taskId": task_id, "resumed": req.approved}
 
 
 @router.get("/{task_id}")

@@ -55,6 +55,60 @@ class SensorTests(unittest.TestCase):
                 self.assertEqual(sensor.main(['log', str(path), '--send']), 0)
                 self.assertEqual(post.call_count, 1)
 
+    def test_watch_clipboard_only_new_matching_content(self):
+        values = ['旧待办', '旧待办', '普通 https://example.com/', '会议 https://meet.google.com/abc',
+                  '会议 https://meet.google.com/abc', '会议 https://zoom.us/j/123?pwd=fixture',
+                  '待办：明天跟进', '报错：磁盘满了']
+        with (patch.object(sensor, 'read_clipboard', side_effect=values),
+              patch.object(sensor, 'post_signal', return_value='stored') as post,
+              redirect_stdout(io.StringIO()) as out):
+            watch = sensor.DesktopWatch(clipboard=True, log_path=None)
+            for _ in values[1:]:
+                watch.poll(sensor.DEFAULT_URL)
+            self.assertEqual([c.args[1]['event_type'] for c in post.call_args_list],
+                             ['clipboard_link', 'clipboard_todo', 'clipboard_error_log'])
+            self.assertNotIn('磁盘', out.getvalue())
+
+    def test_watch_log_ignores_existing_and_partial_lines_and_handles_rotation(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / 'app.log'
+            path.write_bytes(b'ERROR old\nERROR existing fragment')
+            tail = sensor.LogFollower(path)
+            self.assertEqual(tail.poll(), [])
+            with path.open('ab') as f:
+                f.write(b' continued\nINFO ordinary\nERROR new\nERROR still')
+            self.assertEqual([s['content'] for s in tail.poll()], ['ERROR new'])
+            self.assertEqual(tail.poll(), [])
+            with path.open('ab') as f:
+                f.write(b' writing\nERROR token: fixture\n')
+            self.assertEqual([s['content'] for s in tail.poll()], ['ERROR still writing'])
+            path.rename(path.with_suffix('.old'))
+            self.assertEqual(tail.poll(), [])
+            path.write_bytes(b'ERROR rotated\n')
+            self.assertEqual([s['content'] for s in tail.poll()], ['ERROR rotated'])
+
+    def test_watch_needs_confirmation_and_preserves_retry_event_id(self):
+        with (patch('sys.stdin.isatty', return_value=True), patch('builtins.input', return_value='no'),
+              patch.object(sensor, 'read_clipboard') as read, redirect_stdout(io.StringIO())):
+            self.assertEqual(sensor.main(['watch', '--clipboard']), 0)
+            read.assert_not_called()
+        with (patch.object(sensor, 'read_clipboard', side_effect=['', '待办：跟进', '待办：跟进']),
+              patch.object(sensor, 'post_signal', side_effect=[TimeoutError(), 'duplicate']) as post,
+              patch.object(sensor.time, 'monotonic', side_effect=[0, 0, 10]),
+              redirect_stderr(io.StringIO()), redirect_stdout(io.StringIO())):
+            watch = sensor.DesktopWatch(clipboard=True, log_path=None)
+            watch.poll(sensor.DEFAULT_URL)
+            watch.poll(sensor.DEFAULT_URL)
+            self.assertEqual(post.call_args_list[0].args[1]['event_id'], post.call_args_list[1].args[1]['event_id'])
+            self.assertFalse(watch.pending)
+
+    def test_desktop_events_do_not_enter_model_summary(self):
+        import harness
+        with patch.dict(os.environ, {'HARNESS_USE_LLM': '1', 'DEEPSEEK_API_KEY': 'fixture'}):
+            self.assertTrue(harness._use_summary_model([{'source': 'example'}]))
+            for source in ('desktop_clipboard', 'local_log', 'desktop_cli'):
+                self.assertFalse(harness._use_summary_model([{'source': 'example'}, {'source': source}]))
+
     def test_real_router_accepts_sources_and_deduplicates(self):
         import harness
         import task_queue

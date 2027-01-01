@@ -11,7 +11,9 @@ import json
 import os
 import sys
 import tempfile
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest.mock import AsyncMock, patch
 
 ROOT = Path(__file__).resolve().parent
 if str(ROOT) not in sys.path:
@@ -130,6 +132,47 @@ def main() -> int:
         expect("ChatSession 注入行为偏好层", "行为偏好层（v1" in utility_prompt)
         expect("ChatSession 保留原有可视化指令", "对话可视化" in utility_prompt)
         expect("视频技能会话不被注入", "行为偏好层" not in video_session.get_system_prompt())
+        feishu_prompt = ChatSession("feishu-chat", []).get_system_prompt()
+        expect("飞书保留纯文本规则且不注入可视化", "纯文本" in feishu_prompt and "对话可视化" not in feishu_prompt)
+        with patch("viz_prompt.VIZ_ENABLED", False):
+            expect("关闭可视化后不注入", "对话可视化" not in utility_session.get_system_prompt())
+
+        zone = timezone(timedelta(hours=5, minutes=30))
+        before = datetime(2026, 12, 31, 0, 1, tzinfo=zone)
+        later = before.replace(hour=23)
+        next_day = before + timedelta(days=1)
+        with patch("chat_session.datetime") as clock:
+            clock.now.return_value.astimezone.side_effect = [before, later, next_day]
+            morning, evening, tomorrow = [utility_session.get_system_prompt() for _ in range(3)]
+        prefix, _, tail = morning.partition("\n\n## 当前日期\n")
+        expect("同日不同时刻提示词完全相同", morning == evening)
+        expect("跨日只更新日期尾缀", tomorrow.startswith(prefix + "\n\n## 当前日期\n") and tomorrow != morning)
+        expect("日期尾缀使用本地日期、正确星期和实际偏移", "2026-12-31（星期四，UTC+05:30）" in tail and "2027-01-01（星期五，UTC+05:30）" in tomorrow)
+        expect("可视化在热加载偏好之前", 0 <= prefix.find("对话可视化") < prefix.find("行为偏好层"))
+
+        from tools import datetime_tool
+
+        with patch("tools.datetime_tool.datetime") as clock:
+            clock.now.return_value = before
+            time_result = asyncio.run(datetime_tool.execute({"format": "星期"}, {}))
+        expect("时间工具返回正确星期且接口不变", time_result == {"currentTime": "四", "weekday": "四"})
+
+        async def check_requests():
+            specs = utility_session.get_tool_specs()
+            reverse_specs = list(reversed(specs))
+            history = [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "hello"}]
+            with patch("chat_session.chat_completion", new_callable=AsyncMock) as completion, patch("chat_session.datetime") as clock:
+                clock.now.return_value = before
+                await utility_session.invoke_model(messages=history)
+                await utility_session.invoke_model(messages=history, tools=reverse_specs)
+                await utility_session.invoke_model(messages=history, tools=[])
+            default, explicit, empty = [call.kwargs for call in completion.await_args_list]
+            names = [spec["function"]["name"] for spec in default["tools"]]
+            expect("默认和显式工具顺序不同也发出相同请求", default == explicit and names == sorted(names))
+            expect("排序不改动调用方列表", reverse_specs == list(reversed(specs)))
+            expect("显式空工具不回填，历史顺序不变", empty["tools"] is None and empty["messages"][1:] == history)
+
+        asyncio.run(check_requests())
 
         print("8. 相同候选不重复晋升；更好的候选晋升为 v2 并回滚")
         gate_same = asyncio.run(self_improve.gate_candidate(
@@ -142,6 +185,8 @@ def main() -> int:
         expect("高分候选通过门禁", gate_best["passed"], str(gate_best["reasons"]))
         entry_v2 = self_improve.promote_candidate(best_genome, gate_best, judge="mock", note="test v2")
         expect("v2 生效", prompt_store.get_active_version() == 2 and entry_v2["version"] == 2)
+        updated_prompt = utility_session.get_system_prompt()
+        expect("原会话热加载 v2，静态前缀不变", "行为偏好层（v2" in updated_prompt and updated_prompt.split("## 行为偏好层", 1)[0] == utility_prompt.split("## 行为偏好层", 1)[0])
         rolled = self_improve.rollback()
         expect("回滚退回 v1", rolled["version"] == 1 and prompt_store.get_active_version() == 1)
         expect("回滚写入审计历史", prompt_store.load_store()["history"][-1]["action"] == "rollback")

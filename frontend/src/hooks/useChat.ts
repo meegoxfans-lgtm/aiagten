@@ -38,6 +38,10 @@ export function useChat() {
     // token 用量：优先真实 API usage，演示/错误时用估算兜底
     const [tokenUsage, setTokenUsage] = useState<TokenUsage | null>(null)
     const abortRef = useRef<AbortController | null>(null)
+    // 插话：流式生成中用户发送新消息时，保存已生成的部分回复（不丢弃）
+    const interruptRef = useRef<{ text: string; blocks: ChatBlock[] } | null>(null)
+    // 流代际 token：旧流的回调发现自己过期就整段跳过，不误清新流状态
+    const streamSeqRef = useRef(0)
 
     const isStreaming = status === 'loading' || status === 'streaming'
 
@@ -207,9 +211,41 @@ export function useChat() {
         sessionContext?: { sessionId: string; conversationId?: string; createConversation?: boolean },
     ) => {
         if (!rawText.trim() && uploadedFiles.length === 0) return
-        if (status === 'loading' || status === 'streaming') return
+
+        // ── 插话：流式生成中用户发送新消息 ──────────────────────────
+        // 中断当前生成，把已生成的部分回复保留为 assistant 消息（不丢弃），
+        // 新消息作为下一轮发送；后端把部分回复写入记忆作上下文
+        let baseMessages = messages
+        let interruptPayload: Record<string, unknown> | undefined
+        if (status === 'loading' || status === 'streaming') {
+            if (abortRef.current) { abortRef.current.abort(); abortRef.current = null }
+            const partial = interruptRef.current
+            interruptRef.current = null
+            flushAndClear()
+            setStreamingBlocks([])
+            setStreamingText('')
+            if (partial && partial.text.trim()) {
+                const partialAssistant: ChatMessage = {
+                    role: 'assistant',
+                    content: partial.text,
+                    blocks: partial.blocks,
+                }
+                baseMessages = [...messages, partialAssistant]
+            }
+            // 被中断轮次的用户原消息：即使部分回复为空也必须带上，
+            // 否则后端记忆里会丢失上一轮问题，模型只看到新消息
+            const lastMsg = messages[messages.length - 1]
+            interruptPayload = {
+                interruptPartialAssistant: partial?.text || '',
+                interruptUserMessage: lastMsg && lastMsg.role === 'user' ? lastMsg.content : '',
+            }
+            setStatus('idle')
+        }
+
+        const mySeq = ++streamSeqRef.current
         if (abortRef.current) abortRef.current.abort()
-        abortRef.current = new AbortController()
+        const myController = new AbortController()
+        abortRef.current = myController
 
         setError(null)
         setStatus('loading')
@@ -220,13 +256,14 @@ export function useChat() {
         const userMessage: ChatMessage = {
             role: 'user',
             content: rawText,
+            isInterruption: interruptPayload ? true : undefined,
             files: uploadedFiles.length > 0 ? [...uploadedFiles] : undefined,
         }
-        const updatedMessages = [...messages, userMessage]
+        const updatedMessages = [...baseMessages, userMessage]
         setMessages(updatedMessages)
 
         const requestPayload: Record<string, unknown> = {
-            messages: [...messages, {
+            messages: [...baseMessages, {
                 role: 'user',
                 content: rawText,
                 files: uploadedFiles.length > 0 ? [...uploadedFiles] : undefined,
@@ -235,6 +272,7 @@ export function useChat() {
             skill: mode,
             clientIP,
         }
+        if (interruptPayload) Object.assign(requestPayload, interruptPayload)
         // 传递会话归属
         if (sessionContext?.sessionId) {
             requestPayload.sessionId = sessionContext.sessionId
@@ -245,69 +283,104 @@ export function useChat() {
             }
         }
 
+        // 只在普通请求尚未收到响应头时补发一次；插话不盲目重发。
         try {
-            const resp = await fetch('/api/chat', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify(requestPayload),
-                signal: abortRef.current.signal,
-            })
-
-            if (!resp.ok) {
-                const errData = await resp.json().catch(() => ({ error: '请求失败' }))
-                throw new Error(errData.error || `请求失败 (${resp.status})`)
-            }
-
-            setStatus('streaming')
-            const reader = resp.body!.getReader()
-            const decoder = new TextDecoder()
-            let buffer = ''
-            let isDone = false
-            const collectedBlocks: ChatBlock[] = []
+        for (let attempt = 1; attempt <= 2; attempt++) {
             let collectedText = ''
-            let gotRealUsage = false
+            let accepted = false
+            try {
+                const resp = await fetch('/api/chat', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(requestPayload),
+                    signal: myController.signal,
+                })
 
-            while (!isDone) {
-                const { done, value } = await reader.read()
-                if (done) break
-                buffer += decoder.decode(value, { stream: true })
-                const lines = buffer.split('\n')
-                buffer = lines.pop() || ''
+                if (!resp.ok) {
+                    const errData = await resp.json().catch(() => ({ error: '请求失败' }))
+                    throw new Error(errData.error || `请求失败 (${resp.status})`)
+                }
 
-                for (const line of lines) {
-                    if (!line.trim()) continue
-                    try {
-                        const chunk = JSON.parse(line)
-                        addChunk(chunk)
-                        if (chunk.type === 'text') collectedText += chunk.content || ''
-                        if (chunk.type === 'usage' && chunk.totalTokens > 0) {
-                            applyUsageChunk(chunk)
-                            gotRealUsage = true
-                        }
-                        appendCollectedBlock(collectedBlocks, chunk)
-                        if (chunk.type === 'done') isDone = true
-                    } catch { /* skip */ }
+                accepted = true
+                if (mySeq !== streamSeqRef.current) return
+                setStatus('streaming')
+                const reader = resp.body!.getReader()
+                const decoder = new TextDecoder()
+                let buffer = ''
+                let isDone = false
+                const collectedBlocks: ChatBlock[] = []
+                let gotRealUsage = false
+                let gotErrorChunk = false
+
+                while (!isDone) {
+                    const { done, value } = await reader.read()
+                    if (done) break
+                    buffer += decoder.decode(value, { stream: true })
+                    const lines = buffer.split('\n')
+                    buffer = lines.pop() || ''
+
+                    for (const line of lines) {
+                        if (!line.trim()) continue
+                        try {
+                            const chunk = JSON.parse(line)
+                            addChunk(chunk)
+                            if (chunk.type === 'text') collectedText += chunk.content || ''
+                            if (chunk.type === 'error') {
+                                // 错误文本保留进最终消息——否则流结束后只剩空气泡, 用户看到"问了没反应"
+                                gotErrorChunk = true
+                                collectedText += `⚠️ ${chunk.error || '服务端错误'}\n`
+                            }
+                            if (chunk.type === 'usage' && chunk.totalTokens > 0) {
+                                applyUsageChunk(chunk)
+                                gotRealUsage = true
+                            }
+                            appendCollectedBlock(collectedBlocks, chunk)
+                            // 插话支持：持续记录已生成内容，中断时不丢
+                            interruptRef.current = { text: collectedText, blocks: [...collectedBlocks] }
+                            if (chunk.type === 'done' || chunk.type === 'error') isDone = true
+                        } catch { /* skip */ }
+                        if (isDone) break
+                    }
                     if (isDone) break
                 }
-                if (isDone) break
+
+                flushAndClear()
+                // 过期流 (已被插话取代) — 不写入消息, 不改状态
+                if (mySeq !== streamSeqRef.current) return
+                interruptRef.current = null
+
+                if (!isDone) {
+                    const notice = '回复连接提前结束，未收到完成信号。请重新发送问题。'
+                    collectedText += `\n${notice}`
+                    collectedBlocks.push({ type: 'text', content: notice })
+                } else if (!gotErrorChunk && !collectedText.trim()) {
+                    const notice = '服务没有返回回复正文，请重新发送问题。'
+                    collectedText = notice
+                    collectedBlocks.push({ type: 'text', content: notice })
+                }
+
+                if (!gotRealUsage) applyEstimate(updatedMessages, collectedText)
+                const assistantMessage: ChatMessage = { role: 'assistant', content: collectedText, blocks: collectedBlocks }
+                setMessages(prev => trimMsgs([...prev, assistantMessage]))
+                setStreamingBlocks([])
+                setStreamingText('')
+                setStatus('idle')
+                break
+            } catch (err: any) {
+                flushAndClear()
+                // 过期流 (已被插话取代) — 整段跳过, 避免 setStatus('idle') 误清新流状态
+                if (mySeq !== streamSeqRef.current) return
+                if (err.name === 'AbortError') { setStatus('idle'); return }
+                // 已开始生成或携带插话时，盲目重发会重复执行工具或丢失插话。
+                if (!accepted && !interruptPayload && attempt < 2) continue
+                setError(accepted ? '回复连接中断，请重新发送问题。' : (err.message || '未能连接聊天服务'))
+                setStatus('error')
+                break
             }
-
-            flushAndClear()
-
-            if (!gotRealUsage) applyEstimate(updatedMessages, collectedText)
-            const assistantMessage: ChatMessage = { role: 'assistant', content: collectedText, blocks: collectedBlocks }
-            setMessages(prev => trimMsgs([...prev, assistantMessage]))
-            setStreamingBlocks([])
-            setStreamingText('')
-            setStatus('idle')
-        } catch (err: any) {
-            flushAndClear()
-            if (err.name === 'AbortError') { setStatus('idle'); return }
-            setError(err.message || '未知错误')
-            setStatus('error')
-            setMessages(prev => prev.slice(0, -1))
+        }
         } finally {
-            abortRef.current = null
+            // 只清理自己创建的 controller，避免插话后误清新流的 controller
+            if (abortRef.current === myController) abortRef.current = null
         }
     }, [messages, status, addChunk, trimMsgs, enqueue, flush, flushAndClear, reset, applyUsageChunk, applyEstimate])
 
@@ -389,6 +462,7 @@ export function useChat() {
 
     const cancelStream = useCallback(() => {
         if (abortRef.current) { abortRef.current.abort(); abortRef.current = null }
+        interruptRef.current = null
         flushAndClear()
         setStatus('idle')
     }, [flushAndClear])

@@ -54,7 +54,7 @@ export default function App() {
     const [uploadedFiles, setUploadedFiles] = useState<UploadedFile[]>([])
     const [atRefs, setAtRefs] = useState<AtReference[]>(atReferences)
     const [sidebarCollapsed, setSidebarCollapsed] = useState(false)
-    const [panelCollapsed, setPanelCollapsed] = useState(false)
+    const [panelCollapsed, setPanelCollapsed] = useState(true)
     // 提问大纲
     const [outlineCollapsed, setOutlineCollapsed] = useState(false)
     const [outlineActive, setOutlineActive] = useState(-1)
@@ -285,19 +285,8 @@ export default function App() {
                 onRename={conversations.renameConversation}
             />
 
-            {/* 左侧第二栏 — 提问大纲 */}
-            {view === 'chat' && (
-                <QuestionOutline
-                    messages={chat.messages}
-                    activeIndex={outlineActive}
-                    collapsed={outlineCollapsed}
-                    onToggleCollapse={() => setOutlineCollapsed(!outlineCollapsed)}
-                    onJump={handleJumpToQuestion}
-                />
-            )}
-
-            {/* 右侧主区域 — 宽度为左侧会话栏的 2 倍 */}
-            <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
+            {/* 主区域随会话栏收起，为聊天正文和输入区释放空间。 */}
+            <div className={`flex min-w-0 flex-1 flex-col overflow-hidden${view === 'chat' && sidebarCollapsed ? ' chat-wide' : ''}`}>
                 <Header
                     mode={mode}
                     onSetMode={setMode}
@@ -351,19 +340,31 @@ export default function App() {
                     </div>
                 ) : (
                     <>
-                        <ChatBody
-                            messages={chat.messages}
-                            isStreaming={chat.isStreaming}
-                            streamingText={chat.streamingText}
-                            streamingBlocks={chat.streamingBlocks}
-                            error={chat.error}
-                            mode={mode}
-                            onSendText={(t) => handleSend(t, null)}
-                            onFeedback={handleChatFeedback}
-                            onRouteFeedback={handleRouteFeedback}
-                            onActiveQuestionChange={setOutlineActive}
-                            jumpTo={jumpTarget}
-                        />
+                        <div className="flex min-h-0 flex-1">
+                            {/* 提问大纲嵌套在聊天界面左侧，不再是外层独立栏 */}
+                            {view === 'chat' && (
+                                <QuestionOutline
+                                    messages={chat.messages}
+                                    activeIndex={outlineActive}
+                                    collapsed={outlineCollapsed}
+                                    onToggleCollapse={() => setOutlineCollapsed(!outlineCollapsed)}
+                                    onJump={handleJumpToQuestion}
+                                />
+                            )}
+                            <ChatBody
+                                messages={chat.messages}
+                                isStreaming={chat.isStreaming}
+                                streamingText={chat.streamingText}
+                                streamingBlocks={chat.streamingBlocks}
+                                error={chat.error}
+                                mode={mode}
+                                onSendText={(t) => handleSend(t, null)}
+                                onFeedback={handleChatFeedback}
+                                onRouteFeedback={handleRouteFeedback}
+                                onActiveQuestionChange={setOutlineActive}
+                                jumpTo={jumpTarget}
+                            />
+                        </div>
                         <Footer
                             isStreaming={chat.isStreaming}
                             isRetrying={isRetrying}

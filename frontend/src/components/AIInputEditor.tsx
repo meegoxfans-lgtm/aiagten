@@ -3,6 +3,7 @@ import type { SlashCommand, AtReference, StructuredRequest } from '../types'
 
 export interface AIInputEditorRef {
     clear: () => void
+    submit: () => void
     setValue: (text: string) => void
     insertToolReference: (toolName: string) => void
     insertSkillReference: (skillName: string) => void
@@ -18,6 +19,8 @@ interface Props {
     atReferences: AtReference[]
     onSend: (rawText: string, structured: StructuredRequest) => void
     onFileDrop: (files: FileList) => void
+    /** 生成中：Enter 直接发送（插话语义），无需 Ctrl+Enter */
+    streaming?: boolean
 }
 
 interface ChipData {
@@ -27,7 +30,7 @@ interface ChipData {
     data: any
 }
 
-const AIInputEditor = forwardRef<AIInputEditorRef, Props>(({ placeholder, slashCommands, atReferences, onSend, onFileDrop }, ref) => {
+const AIInputEditor = forwardRef<AIInputEditorRef, Props>(({ placeholder, slashCommands, atReferences, onSend, onFileDrop, streaming = false }, ref) => {
     const containerRef = useRef<HTMLDivElement>(null)
     const editorRef = useRef<HTMLDivElement>(null)
     const placeholderRef = useRef<HTMLDivElement>(null)
@@ -42,14 +45,8 @@ const AIInputEditor = forwardRef<AIInputEditorRef, Props>(({ placeholder, slashC
 
     // ─── Imperative handle ──────────────────────────────
     useImperativeHandle(ref, (): AIInputEditorRef => ({
-        clear: () => {
-            if (editorRef.current) {
-                editorRef.current.innerHTML = ''
-                chipsRef.current = []
-                if (placeholderRef.current) placeholderRef.current.style.display = 'block'
-                hideAllMenus()
-            }
-        },
+        clear: () => clearEditor(),
+        submit: () => submit(),
         setValue: (text: string) => {
             if (editorRef.current) {
                 editorRef.current.textContent = text
@@ -196,6 +193,22 @@ const AIInputEditor = forwardRef<AIInputEditorRef, Props>(({ placeholder, slashC
         if (atMenuRef.current) { atMenuRef.current.style.display = 'none'; atVisibleRef.current = false }
     }, [])
 
+    const clearEditor = () => {
+        if (!editorRef.current) return
+        editorRef.current.textContent = ''
+        chipsRef.current = []
+        rangeRef.current = null
+        updatePlaceholder()
+        hideAllMenus()
+    }
+
+    const submit = () => {
+        const request = getStructuredRequest()
+        if (!request.rawText.trim()) return
+        onSend(request.rawText, request)
+        clearEditor()
+    }
+
     // ─── Menu selection ─────────────────────────────────
     const selectMenuItem = (index: number) => {
         const item = filteredRef.current[index]
@@ -285,7 +298,7 @@ const AIInputEditor = forwardRef<AIInputEditorRef, Props>(({ placeholder, slashC
 
     // ─── Handle for slash commands ──────────────────────
     const getHandle = () => ({
-        clear: () => { editorRef.current!.innerHTML = ''; chipsRef.current = []; updatePlaceholder(); hideAllMenus() },
+        clear: clearEditor,
         insertToolReference: (toolName: string) => insertChip({ label: toolName, type: 'tool', desc: '', data: { toolName } }),
         insertSkillReference: (skillName: string) => insertChip({ label: skillName, type: 'skill', desc: '', data: { skillName } }),
         insertDocReference: (docUri: string) => insertChip({ label: docUri, type: 'doc', desc: '', data: { uri: docUri } }),
@@ -368,10 +381,11 @@ const AIInputEditor = forwardRef<AIInputEditorRef, Props>(({ placeholder, slashC
             if (e.key === 'Enter' || e.key === 'Tab') { e.preventDefault(); selectMenuItem(selectedIdxRef.current); return }
             if (e.key === 'Escape') { e.preventDefault(); hideAllMenus(); return }
         }
-        if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
+        // 生成中：Enter 直接发送（插话语义，用户已明确表达意图）；
+        // 非流式：保持 Ctrl+Enter 发送，避免误触
+        if (e.key === 'Enter' && (streaming || e.ctrlKey || e.metaKey)) {
             e.preventDefault()
-            const text = getText()
-            if (text.trim()) onSend(text, getStructuredRequest())
+            submit()
         }
     }
 
