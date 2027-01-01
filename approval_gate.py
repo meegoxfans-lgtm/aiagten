@@ -36,6 +36,8 @@ READONLY_TOOLS = {
     "calculator", "datetime_tool", "get_weather", "get_location",
     "unit_convert", "text_transform", "file_read", "grep", "glob",
     "read_file", "ls", "cat", "search",
+    # 飞书本地项目文件只读咨询工具（带 path/query 参数，不能被误判为写操作）
+    "feishu_list_files", "feishu_read_file", "feishu_search_files",
 }
 
 # 写文件类工具：触发门禁（改前快照 + 审批）

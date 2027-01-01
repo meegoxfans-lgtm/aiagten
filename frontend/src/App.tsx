@@ -297,7 +297,7 @@ export default function App() {
                 />
                 {message && <div className="harness-notice" role="status" onClick={() => setMessage('')}>{message}</div>}
                 {view !== 'harness' && (notice || background.length > 0) && <aside className="harness-toast-stack" aria-live="polite">
-                    {notice && <div className="harness-toast"><b>主动提醒</b><div className="harness-toast-body">{notice}</div></div>}
+                    {notice && <div className="harness-toast"><button className="harness-toast-close" onClick={() => setNotice('')}>×</button><b>主动提醒</b><div className="harness-toast-body">{notice}</div></div>}
                     {background.length > 0 && <details className="harness-toast">
                         <summary>后台任务 · {background.length} 条最近更新</summary>
                         {background.map(task => <div key={task.task_id} className="harness-toast-body">

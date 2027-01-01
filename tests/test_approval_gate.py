@@ -28,6 +28,14 @@ def test_classify() -> None:
     assert approval_gate.classify_tool_risk("delete_file", {"path": "db.sqlite3"})[0] == "danger"
     assert not approval_gate.is_gated("local_text_read", {})
     assert approval_gate.is_gated("write_file", {"path": "x.py"})
+    # 飞书只读文件咨询工具不能被 path 参数误判为写操作（否则会卡在人工审批）
+    for name, args in (
+        ("feishu_list_files", {"path": "tools"}),
+        ("feishu_read_file", {"path": "README.md"}),
+        ("feishu_search_files", {"query": "FEISHU_GROUP_ENABLED"}),
+    ):
+        assert approval_gate.classify_tool_risk(name, args)[0] == "read"
+        assert not approval_gate.is_gated(name, args)
 
 
 def test_snapshot_roundtrip() -> None:
