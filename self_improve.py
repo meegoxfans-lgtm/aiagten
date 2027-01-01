@@ -104,7 +104,8 @@ def run_regression_tests(timeout: int = 300) -> list[dict[str, Any]]:
 
 async def evaluate_prompt(genome: dict[str, str], judge: str, cases: list[dict[str, Any]]) -> tuple[float, dict[str, Any]]:
     chrom = prompt_ga.Chromosome(genome=dict(genome))
-    evaluator = prompt_ga.Evaluator(judge, cases)
+    concurrency = max(1, int(os.getenv("PROMPT_GA_CONCURRENCY", "2")))
+    evaluator = prompt_ga.Evaluator(judge, cases, concurrency=concurrency)
     return await evaluator.evaluate(chrom)
 
 
