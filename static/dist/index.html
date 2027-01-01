@@ -11,6 +11,8 @@
     <script src="https://cdn.jsdelivr.net/npm/@highlightjs/cdn-assets@11.9.0/highlight.min.js"></script>
     <script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
     <script src="https://cdn.jsdelivr.net/npm/roughjs@4.6.6/bundled/rough.js"></script>
+    <!-- CDN 不可达时回退本地副本（手绘线稿图标依赖 window.rough） -->
+    <script>window.rough || document.write('<script src="/static/rough.js"><\/script>')</script>
     <!-- 对话可视化：手写字体（英文 Kalam / 中文霞鹜文楷）+ perfect-freehand 笔锋 -->
     <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@fontsource/kalam@5.2.8/400.css" />
     <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/lxgw-wenkai-webfont@1.7.0/style.css" />
@@ -34,7 +36,7 @@
             }
         }
     </script>
-  <script type="module" crossorigin src="/assets/index-BnJlJZz9.js"></script>
+  <script type="module" crossorigin src="/assets/index-B16foEST.js"></script>
   <link rel="stylesheet" crossorigin href="/assets/index-XsyEon9U.css">
 </head>
 <body>

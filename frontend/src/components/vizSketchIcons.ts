@@ -56,15 +56,16 @@ export function drawSketchIcon(
   animate = true,
 ): SVGGElement | null {
   const pathData = (SKETCH_ICON_PATHS as Record<string, string>)[iconName]
-  if (!pathData || !rc) return null
+  if (!pathData) return null
 
   const wrapper = document.createElementNS(SVG_NS, 'g')
   const scale = size / 24
   wrapper.setAttribute('transform', `translate(${x}, ${y}) scale(${scale})`)
 
-  const roughNode = (() => {
+  let roughNode: SVGElement | SVGGElement | null = null
+  if (rc) {
     try {
-      return rc.path(pathData, {
+      roughNode = rc.path(pathData, {
         stroke: strokeColor,
         strokeWidth: 1.8 / scale,
         roughness: 1.35, // 保持恰到好处的手绘抖动感
@@ -72,10 +73,19 @@ export function drawSketchIcon(
         seed: hashSeed(iconName),
       })
     } catch {
-      return null // 坏路径不拖垮整块白板
+      roughNode = null // 坏路径不拖垮整块白板
     }
-  })()
-  if (!roughNode) return null
+  }
+  if (!roughNode) {
+    // rough.js 不可用时的降级：原生 path 画同样线稿（少了手绘质感，形状仍在）
+    roughNode = document.createElementNS(SVG_NS, 'path')
+    roughNode.setAttribute('d', pathData)
+    roughNode.setAttribute('fill', 'none')
+    roughNode.setAttribute('stroke', strokeColor)
+    roughNode.setAttribute('stroke-width', String(1.8 / scale))
+    roughNode.setAttribute('stroke-linecap', 'round')
+    roughNode.setAttribute('stroke-linejoin', 'round')
+  }
   wrapper.appendChild(roughNode)
 
   if (animate) {
