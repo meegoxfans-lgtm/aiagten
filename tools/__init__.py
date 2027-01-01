@@ -53,18 +53,22 @@ def _fs_enabled() -> bool:
     return value == "1"
 
 
+_FS_TOOLS = ["feishu_list_files", "feishu_read_file", "feishu_search_files"]
+_FS_PROMPT = (
+    "你可以只读查询本机项目目录：询问目录结构时用 feishu_list_files，"
+    "查看具体文件内容时用 feishu_read_file，按关键词定位代码或文档时用 feishu_search_files。"
+    "路径统一使用项目根目录内的相对路径；只依据工具返回的真实内容作答，不臆造文件路径或内容，"
+    "不执行任何命令、不修改文件，也不回答允许目录之外的内容。"
+)
+
+
 def _feishu_chat_skill() -> SkillMeta:
     """飞书问答只使用只读工具；本地文件咨询默认关闭，由 FEISHU_FS_ENABLED=1 显式开启。"""
     tool_names = ["calculator", "datetime", "unit_convert", "get_weather", "web_search"]
     prompt = "你是飞书私聊问答助手。用简洁的纯文本回答；不确定时说明，不声称执行过操作。"
     if _fs_enabled():
-        tool_names += ["feishu_list_files", "feishu_read_file", "feishu_search_files"]
-        prompt += (
-            "你可以只读查询本机项目目录：询问目录结构时用 feishu_list_files，"
-            "查看具体文件内容时用 feishu_read_file，按关键词定位代码或文档时用 feishu_search_files。"
-            "路径统一使用项目根目录内的相对路径；只依据工具返回的真实内容作答，不臆造文件路径或内容，"
-            "不执行任何命令、不修改文件，也不回答允许目录之外的内容。"
-        )
+        tool_names += _FS_TOOLS
+        prompt += " " + _FS_PROMPT
     return SkillMeta(
         id="feishu-chat", name="飞书问答",
         description="本人私聊与白名单群聊的文字问答",
@@ -75,20 +79,27 @@ def _feishu_chat_skill() -> SkillMeta:
 
 
 def _utility_skill() -> SkillMeta:
+    tool_names = ["calculator", "datetime", "unit_convert", "get_location", "get_weather", "harness_rule", "harness_focus", "web_search"]
+    prompt = (
+        "你是一个实用工具助手，擅长使用各种工具解决用户问题。"
+        "对于数学计算、日期查询、单位换算等问题，请使用相应工具获取准确结果。"
+        "当用户要求调整提醒规则、免打扰、静默、汇总策略或重点关注内容时，"
+        "调用 harness_rule 或 harness_focus 立即生效，不要只口头承诺。"
+    )
+    routing_hints = ["计算", "时间", "换算", "天气", "位置", "提醒", "规则", "关注"]
+    if _fs_enabled():
+        tool_names += _FS_TOOLS
+        prompt += " " + _FS_PROMPT
+        routing_hints += ["读取", "文件", "目录"]
     return SkillMeta(
         id="utility-skill",
         name="实用工具",
-        description="提供计算器、日期时间、单位换算与 Personal Agent 提醒规则定制能力",
-        system_prompt=(
-            "你是一个实用工具助手，擅长使用各种工具解决用户问题。"
-            "对于数学计算、日期查询、单位换算等问题，请使用相应工具获取准确结果。"
-            "当用户要求调整提醒规则、免打扰、静默、汇总策略或重点关注内容时，"
-            "调用 harness_rule 或 harness_focus 立即生效，不要只口头承诺。"
-        ),
-        tool_names=["calculator", "datetime", "unit_convert", "get_location", "get_weather", "harness_rule", "harness_focus", "web_search"],
+        description="提供计算器、日期时间、单位换算、提醒规则与本地项目文件只读查询能力",
+        system_prompt=prompt,
+        tool_names=tool_names,
         output_policy="concise-utility",
         result_policy="tool-first",
-        routing_hints=["计算", "时间", "换算", "天气", "位置", "提醒", "规则", "关注"],
+        routing_hints=routing_hints,
         tags=["utility", "calculator", "datetime", "weather"],
         fallback_policy="direct-answer",
         default=True,
@@ -96,16 +107,23 @@ def _utility_skill() -> SkillMeta:
 
 
 def _reader_skill() -> SkillMeta:
+    tool_names = ["web_browse", "web_search", "get_weather", "get_location"]
+    prompt = (
+        "你是一个信息读取助手，擅长读取本地文件和浏览网页。"
+        "遇到 http/https 链接或网址时，必须先使用 web_browse 工具抓取网页内容再回答；"
+        "对于需要查看本地文件内容的请求，请使用相应工具。"
+    )
+    if _fs_enabled():
+        tool_names += _FS_TOOLS
+        prompt += " " + _FS_PROMPT
+    else:
+        tool_names += ["local-text-read", "list_files"]
     return SkillMeta(
         id="reader-skill",
         name="信息读取",
         description="提供本地文件读取、网页浏览等信息获取能力",
-        system_prompt=(
-            "你是一个信息读取助手，擅长读取本地文件和浏览网页。"
-            "遇到 http/https 链接或网址时，必须先使用 web_browse 工具抓取网页内容再回答；"
-            "对于需要查看本地文件内容的请求，请使用相应工具。"
-        ),
-        tool_names=["local-text-read", "list_files", "web_browse", "web_search", "get_weather", "get_location"],
+        system_prompt=prompt,
+        tool_names=tool_names,
         output_policy="detailed-explanation",
         result_policy="summary-first",
         routing_hints=["文件", "读取", "浏览", "查看", "内容"],

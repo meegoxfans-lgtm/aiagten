@@ -378,11 +378,19 @@ const ChatBody: React.FC<Props> = ({ messages, isStreaming, streamingText, strea
             const rows = el.querySelectorAll<HTMLElement>('[data-q-idx]')
             if (rows.length === 0) { activeCbRef.current?.(-1); return }
             const top = el.getBoundingClientRect().top
+            // 二分查找当前可见条目：每帧最多读 log2(N) 次几何，避免全量 getBoundingClientRect 触发强制同步布局
+            let lo = 0
+            let hi = rows.length - 1
             let active = 0
-            rows.forEach((row) => {
-                const r = row.getBoundingClientRect()
-                if (r.top - top <= 96) active = Number(row.dataset.qIdx)
-            })
+            while (lo <= hi) {
+                const mid = (lo + hi) >> 1
+                if (rows[mid].getBoundingClientRect().top - top <= 96) {
+                    active = Number(rows[mid].dataset.qIdx)
+                    lo = mid + 1
+                } else {
+                    hi = mid - 1
+                }
+            }
             activeCbRef.current?.(active)
         }
         const onScroll = () => {

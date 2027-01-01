@@ -5,6 +5,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import sys
 
 import tools  # noqa: F401  触发工具与技能注册
+import approval_gate
 from chat_service import resolve_skill
 from skill_registry import skill_registry
 from tools.web_browse import GITHUB_REPO_RE, _html_to_text
@@ -56,6 +57,13 @@ def main() -> int:
     expect("reader-skill 含 web_browse", bool(reader and "web_browse" in reader.tool_names))
     expect("reader-skill 提示词要求链接走 web_browse", bool(reader and "web_browse" in reader.system_prompt))
     expect("utility-skill 不含 web_browse（说明必须升级技能）", bool(utility and "web_browse" not in utility.tool_names))
+    fs_tools = {"feishu_list_files", "feishu_read_file", "feishu_search_files"}
+    if tools._fs_enabled():
+        expect("utility-skill 含只读文件工具", bool(utility and fs_tools <= set(utility.tool_names)))
+        expect("utility-skill 提示词引导文件读取", bool(utility and "feishu_read_file" in utility.system_prompt))
+        expect("reader-skill 含只读文件工具", bool(reader and fs_tools <= set(reader.tool_names)))
+        expect("reader-skill 提示词引导文件读取", bool(reader and "feishu_read_file" in reader.system_prompt))
+    expect("只读文件工具全在门禁白名单", bool(fs_tools <= approval_gate.READONLY_TOOLS))
 
     print("4. web_browse：GitHub 链接解析与 HTML 清洗")
     match = GITHUB_REPO_RE.match("https://github.com/simplexai-labs/PolyStrata")
