@@ -171,7 +171,7 @@ python self_improve.py status
 门禁规则（任一不通过即驳回，线上保持原版本）：
 
 1. 候选基因组只能由 `prompt_ga` 预先写好的等位基因组合而成，不能发明新说法；
-2. 回归测试全部通过：`test_skill_routing.py`、`test_agent.py --unit`、`test_rag.py --unit`；
+2. 回归测试全部通过：`tests/test_skill_routing.py`、`tests/test_agent.py --unit`、`tests/test_rag.py --unit`；
 3. 评估集分数比当前生效版本至少高 `--min-delta`（默认 0.01），且评估无报错；
 4. `mock` 模拟分数不能作为晋升依据（演示需显式加 `--allow-mock`），真实晋升用 `rule`/`llm`。
 
@@ -477,10 +477,11 @@ python worker.py --arq     # ARQ Worker 模式（TASK_BROKER=arq，需 Redis）
 
 工程任务按「先调研、再规划、后实施」三阶段执行，阶段间产物写入 `checkpoint_data`，计划须经人工审批才能进入实施：
 
-- 阶段 1 Research（进度 15%）：只读工具（`local_text_read`、`list_files`、`web_search`）扫描代码库与依赖，产出结构化研究简报；
+- 阶段 1 Research（进度 15%）：只读工具（`local-text-read`、`list_files`、`feishu_list_files`、`feishu_read_file`、`feishu_search_files`、`web_search`）扫描代码库与依赖，产出结构化研究简报；
 - 阶段 2 Plan（进度 45%）：纯推理制定实施蓝图，无工具调用；产出计划后任务转为 `WAITING_APPROVAL`，Worker 释放资源挂起（`task_queue.approve_and_resume()` 恢复为 `PENDING` 续跑，checkpoint 中 `plan_approved` 与可修改的 `modified_plan` 合并）；
-- 阶段 3 Implement（进度 75 → 100%）：实施代码修改与测试验证，续跑时自动跳过已完成阶段；
-- 事件流：Worker 经 `event_bus` 发布 `task_progress` / `rpi_approval_required`，前端 SSE 实时刷新任务卡片并渲染审批卡（研究简报折叠 + 可编辑计划）；API 不可用时自动 Mock 降级保证流程可跑通。
+- 阶段 3 Implement（进度 75 → 100%）：通过 `write_file` / `file_edit` 实施代码修改（仅限项目根目录内相对路径，敏感/二进制文件拒绝），每次写操作先经 approval_gate 自动快照与人工审批，续跑时自动跳过已完成阶段；本阶段无终端命令工具，只给出建议验证命令，不声称已运行测试；
+- 事件流：Worker 经 `event_bus` 发布 `task_progress` / `rpi_approval_required`，前端 SSE 实时刷新任务卡片并渲染审批卡（研究简报折叠 + 可编辑计划）；
+- 模型与失败语义：RPI 跟随运行时模型切换（`data/active_model.json` + `deepseek._MODEL_PRESETS`）。模型不可用时阶段产物不会伪装成功，任务直接置为 `FAILED` 并说明原因；仅显式设置 `RPI_ALLOW_MOCK=1` 时才允许 Mock 产物空跑测试流程。
 
 ```bash
 curl -X POST http://127.0.0.1:8000/api/tasks/rpi -H "Content-Type: application/json" -d '{"goal": "给 new-agten 增加 /api/health 端点", "auto_approve": false}'

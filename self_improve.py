@@ -32,9 +32,9 @@ import prompt_ga  # noqa: E402
 import prompt_store  # noqa: E402
 
 REGRESSION_TESTS: list[tuple[str, list[str]]] = [
-    ("test_skill_routing", ["test_skill_routing.py"]),
-    ("test_agent_unit", ["test_agent.py", "--unit"]),
-    ("test_rag_unit", ["test_rag.py", "--unit"]),
+    ("test_skill_routing", ["tests/test_skill_routing.py"]),
+    ("test_agent_unit", ["tests/test_agent.py", "--unit"]),
+    ("test_rag_unit", ["tests/test_rag.py", "--unit"]),
 ]
 
 
