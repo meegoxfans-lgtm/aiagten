@@ -110,8 +110,9 @@ async def evaluate_prompt(genome: dict[str, str], judge: str, cases: list[dict[s
 
 
 def _compact_detail(detail: dict[str, Any]) -> dict[str, Any]:
-    keys = ("mode", "toolAcc", "notoolAcc", "refusalAcc", "clarifyAcc", "formatAcc",
-            "errors", "promptChars", "cached", "retries", "rateLimitHits", "minInterval")
+    keys = ("mode", "toolAcc", "toolPrecision", "answerAcc", "notoolAcc", "refusalAcc",
+            "clarifyAcc", "formatAcc", "errors", "promptChars", "cached", "retries",
+            "rateLimitHits", "minInterval")
     return {k: detail[k] for k in keys if k in detail}
 
 

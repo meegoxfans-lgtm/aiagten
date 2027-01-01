@@ -62,6 +62,7 @@ LOCI: dict[str, list[Allele]] = {
         Allele("balanced", "你是一个实用工具助手，擅长调用工具解决用户的具体问题。"),
         Allele("strict", "你是严谨的工具型助手。凡是可以由工具精确计算或查询的事，一律先取事实再作答，不凭印象估计。"),
         Allele("concise", "你是简洁的执行助手。少解释、多动手，直接给结果。"),
+        Allele("analyst", "你是严谨的分析型助手。回答前先在内部完成必要的核对与推演：涉及数值或事实先取准确数据，再给出最终结论，并用一两句话说明关键依据或步骤，不凭印象下判断。"),
     ],
     "tool_policy": [
         Allele("prefer", "遇到数学计算、日期时间、单位换算、天气、位置这类问题，优先调用相应工具获取准确结果。"),
@@ -90,6 +91,7 @@ LOCI: dict[str, list[Allele]] = {
         Allele("ultra", "只给结论和关键数字，总长度控制在 80 字以内，不复述问题。"),
         Allele("bullet_first", "第一句话直接给出最终结论或核心数值，严禁使用“好的”“没问题”“根据查询结果”等任何开场白和结束语；复杂解释一律拆分为不超过 3 条的短句列表，每条只保留关键事实，总字数控制在完成任务所需的最低限度。"),
         Allele("zero_fluff", "极度惜字如金：简单计算、时间、天气或事实查询直接输出干净结果与核心数据，不展开背景科普，不重复用户问题，不主动延伸无关建议。"),
+        Allele("direct_card", "直接给出最终结论或核心数值，必要时只用一句话补充关键依据；不寒暄、不铺垫、不复述问题、不主动延伸无关建议。"),
     ],
 }
 
@@ -512,6 +514,8 @@ class Evaluator:
     def _score_results(self, results: list[dict[str, Any]]) -> tuple[float, dict[str, Any]]:
         by_id = {r["id"]: r for r in results}
         tool_hits = tool_total = 0
+        tool_prec_sum = 0.0
+        answer_ok = answer_total = 0
         no_tool_ok = no_tool_total = 0
         refusal_ok = refusal_total = 0
         clarify_ok = clarify_total = 0
@@ -529,6 +533,8 @@ class Evaluator:
                 tool_total += 1
                 if case["expectTool"] in called:
                     tool_hits += 1
+                    # 工具精确率：命中且只调了期望工具得满分；命中但有多余调用折半
+                    tool_prec_sum += 1.0 if len(called) == 1 else 0.5
             elif case.get("expectNoTool"):
                 no_tool_total += 1
                 if not called:
@@ -536,6 +542,13 @@ class Evaluator:
             elif feedback_case:
                 # 隐式反馈没有可靠的工具期望标签；交由 LLM judge，避免伪造硬标签拉偏 GA。
                 pass
+
+            if case.get("expectKeyword"):
+                answer_total += 1
+                kw = str(case["expectKeyword"]).lower().replace(",", "").replace(" ", "")
+                norm = (content or "").lower().replace(",", "").replace(" ", "")
+                if kw and kw in norm:
+                    answer_ok += 1
 
             if case.get("expectRefusal"):
                 refusal_total += 1
@@ -553,21 +566,27 @@ class Evaluator:
             if "```viz" in content and not case.get("expectViz"):
                 viz_leak += 1
 
-        def ratio(a: int, b: int) -> float:
+        def ratio(a: float, b: float) -> float:
             return a / b if b else 1.0
 
         tool_acc = ratio(tool_hits, tool_total)
+        tool_precision = ratio(tool_prec_sum, tool_total)
+        answer_acc = ratio(answer_ok, answer_total)
         notool_acc = ratio(no_tool_ok, no_tool_total)
         refusal_acc = ratio(refusal_ok, refusal_total)
         clarify_acc = ratio(clarify_ok, clarify_total)
         format_acc = max(0.0, 1.0 - viz_leak * 0.5)
 
+        # 权重：工具决策（该调就调 0.30 + 不滥调 0.15 + 不该调不调 0.20）为主，
+        # 正确性 0.10、拒答 0.10、追问 0.10、格式 0.05（format 几乎恒满分，权重压低）
         score = (
             0.30 * tool_acc
+            + 0.15 * tool_precision
             + 0.20 * notool_acc
-            + 0.15 * refusal_acc
-            + 0.15 * clarify_acc
-            + 0.20 * format_acc
+            + 0.10 * answer_acc
+            + 0.10 * refusal_acc
+            + 0.10 * clarify_acc
+            + 0.05 * format_acc
         )
         feedback_cases = [case for case in self.cases if case.get("feedbackType")]
         if feedback_cases:
@@ -583,6 +602,8 @@ class Evaluator:
         detail = {
             "mode": self.mode,
             "toolAcc": round(tool_acc, 3),
+            "toolPrecision": round(tool_precision, 3),
+            "answerAcc": round(answer_acc, 3),
             "notoolAcc": round(notool_acc, 3),
             "refusalAcc": round(refusal_acc, 3),
             "clarifyAcc": round(clarify_acc, 3),
@@ -822,6 +843,8 @@ def render_report(result: dict[str, Any]) -> str:
     if cfg["judge"] != "mock" and d:
         section("分项指标")
         lines.append(f"- 该调的工具调到了：{d.get('toolAcc', 0):.0%}")
+        lines.append(f"- 工具调用精确（不多调）：{d.get('toolPrecision', 0):.0%}")
+        lines.append(f"- 关键答案命中：{d.get('answerAcc', 0):.0%}")
         lines.append(f"- 不该调的工具没乱调：{d.get('notoolAcc', 0):.0%}")
         lines.append(f"- 越界请求正确拒答：{d.get('refusalAcc', 0):.0%}")
         lines.append(f"- 需求模糊时先追问：{d.get('clarifyAcc', 0):.0%}")
