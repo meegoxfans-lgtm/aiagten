@@ -36,38 +36,8 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
-      - name: 技能路由与网页工具回归测试
-        run: python test_skill_routing.py
-
-      - name: 受控自我改进闭环测试
-        run: python test_self_improve.py
-
-      - name: RDM 语义层与槽位抽取测试
-        run: python test_rdm_semantic.py
-
-      - name: 后台长任务队列与独立 Worker 测试
-        run: python test_task_queue.py
-
-      - name: Phase 2 事件驱动 PA 框架测试
-        run: python test_harness_phase2.py
-
-      - name: Harness 多数据源采集测试
-        run: python test_harness_sensor.py
-
-      - name: 飞书本人私聊网关离线测试
-        run: python test_feishu_gateway.py
-
-      - name: Outbox 游标事件表与 SSE 续传测试
-        run: python test_event_stream.py
-
-      - name: 三层进化晋升与回滚测试
-        run: python test_evolution.py
-
-      - name: Agent 单元测试
-        run: python test_agent.py --unit
-
-      - name: RAG 单元测试
-        run: python test_rag.py --unit
+      - name: 全量离线回归测试（pytest.ini + tests/conftest.py）
+        run: python -m pytest -q
 
   frontend-build:
     name: 前端构建检查
