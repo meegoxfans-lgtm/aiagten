@@ -53,3 +53,6 @@ frontend/.vite/
 
 # 生成产物（白板视频 / 对比图 / 临时脚本，可重新生成）
 outputs/
+
+# GA 闭环实时进度（运行时生成）
+static/ga-progress-data.js

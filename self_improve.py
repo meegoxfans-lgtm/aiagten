@@ -329,11 +329,51 @@ async def run_loop(
     run_tests: bool = True,
     timeout: int = 300,
 ) -> dict[str, Any]:
+    import ga_progress
+
     cases = prompt_ga.load_cases()
     cfg = prompt_ga.GAConfig(population=pop, generations=gen, judge=judge, seed=seed)
-    result = await prompt_ga.evolve(cfg, cases)
+    ga_progress.init(
+        {"judge": judge, "pop": pop, "gen": gen, "seed": seed, "cases": len(cases)},
+        phase="evolving", phase_label="GA 进化中",
+    )
+    ga_progress.update(
+        progress={"estimatedCalls": (pop * gen + 1) * len(cases), "pct": 1},
+        log_text=f"启动闭环：judge={judge} pop={pop} gen={gen}，评估集 {len(cases)} 题",
+    )
+
+    history: list[dict[str, Any]] = []
+
+    def on_case(total_calls: int, error: bool) -> None:
+        ga_progress.note_model_case(total_calls, error=error)
+
+    def on_generation(rec: dict[str, Any]) -> None:
+        history.append(rec)
+        ga_progress.update(
+            progress={
+                "generation": rec["generation"],
+                "evaluatedChromosomes": rec.get("cacheSize", 0),
+                "pct": round(min(85, rec["generation"] * 85 / max(1, gen)), 1),
+            },
+            history=list(history),
+            best={"score": rec["best"], "avg": rec["avg"], "genome": rec.get("bestGenome") or {}},
+            log_text=(
+                f"第 {rec['generation']}/{gen} 代完成：最优 {rec['best']:.4f} "
+                f"均值 {rec['avg']:.4f} 多样性 {rec['diversity']:.2f}"
+            ),
+            force=True,
+        )
+
+    result = await prompt_ga.evolve(cfg, cases, on_generation=on_generation, on_case=on_case)
     best = result["best"]
     genome = best["genome"]
+    ga_progress.update(
+        phase="gate-tests", phase_label="门禁 · 回归测试",
+        progress={"pct": 90},
+        best={"score": best.get("fitness"), "avg": None, "genome": genome},
+        log_text=f"GA 完成，最优适应度 {best.get('fitness')}，进入门禁校验",
+        force=True,
+    )
 
     gate = await gate_candidate(
         genome, judge=judge, min_delta=min_delta, allow_mock=allow_mock,
@@ -357,6 +397,24 @@ async def run_loop(
         "promotedVersion": entry["version"] if entry else None,
     }
     path = _save_loop_record(record)
+    ga_progress.update(
+        phase="promoted" if gate["passed"] else "rejected",
+        phase_label="已晋升生效" if gate["passed"] else "已驳回 · 线上保持原版",
+        progress={"pct": 100},
+        gate={
+            "passed": gate["passed"],
+            "reasons": gate["reasons"],
+            "checks": gate.get("checks"),
+            "candidate": (gate.get("candidate") or {}).get("score"),
+            "baseline": (gate.get("baseline") or {}).get("score"),
+        },
+        result={"promotedVersion": entry["version"] if entry else None, "recordPath": str(path)},
+        log_text=(
+            f"门禁通过，晋升 v{entry['version']}" if gate["passed"]
+            else "门禁未通过：" + "；".join(gate["reasons"])
+        ),
+        force=True,
+    )
     return {"run": record, "gate": gate, "promoted": gate["passed"], "version": entry["version"] if entry else None, "recordPath": str(path)}
 
 

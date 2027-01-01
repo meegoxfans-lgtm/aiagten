@@ -1,0 +1,329 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>受控自我改进闭环 · 实时进度</title>
+<style>
+  :root {
+    --bg: #f7f5f0; --paper: #fffdf9; --ink: #232b33; --muted: #6c7885;
+    --line: #e3ded4; --blue: #3b82f6; --teal: #0d9488; --amber: #d97706;
+    --green: #16a34a; --red: #dc2626; --violet: #7c3aed;
+    --shadow: 0 2px 10px rgba(35,43,51,.06);
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 28px 24px 48px; background: var(--bg); color: var(--ink);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+    background-image: radial-gradient(#e6e1d6 1px, transparent 1px);
+    background-size: 22px 22px;
+  }
+  .wrap { max-width: 1120px; margin: 0 auto; }
+  header { display: flex; align-items: flex-end; justify-content: space-between; gap: 16px; margin-bottom: 22px; flex-wrap: wrap; }
+  h1 { margin: 0; font-size: 24px; letter-spacing: .4px; display: flex; align-items: center; gap: 10px; }
+  h1 .mark { width: 10px; height: 10px; border-radius: 50%; background: var(--teal); box-shadow: 0 0 0 5px rgba(13,148,136,.14); }
+  .sub { color: var(--muted); font-size: 13px; margin-top: 6px; }
+  .head-right { display: flex; align-items: center; gap: 10px; }
+  .badge {
+    display: inline-flex; align-items: center; gap: 7px; padding: 7px 14px; border-radius: 999px;
+    font-size: 13px; font-weight: 600; background: #fff; border: 1.5px solid var(--line);
+  }
+  .badge .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--blue); animation: pulse 1.6s infinite; }
+  .badge.evolving .dot { background: var(--blue); }
+  .badge.gate-tests .dot, .badge.gate-eval .dot { background: var(--amber); }
+  .badge.promoted { border-color: #bbf7d0; background: #f0fdf4; color: #15803d; }
+  .badge.promoted .dot { background: var(--green); animation: none; }
+  .badge.rejected { border-color: #fecaca; background: #fef2f2; color: #b91c1c; }
+  .badge.rejected .dot { background: var(--red); animation: none; }
+  @keyframes pulse { 0%,100% { opacity: 1; transform: scale(1); } 50% { opacity: .35; transform: scale(.75); } }
+  button {
+    border: 1.5px solid var(--line); background: var(--paper); color: var(--ink);
+    padding: 7px 13px; border-radius: 9px; cursor: pointer; font-size: 13px; font-weight: 600;
+  }
+  button:hover { border-color: var(--teal); color: var(--teal); }
+  .card {
+    background: var(--paper); border: 1.5px solid var(--line); border-radius: 14px;
+    box-shadow: var(--shadow); padding: 18px 20px; margin-bottom: 16px;
+  }
+  .card h2 { margin: 0 0 14px; font-size: 14px; font-weight: 700; color: var(--muted); letter-spacing: .8px; text-transform: uppercase; }
+
+  /* 阶段时间轴 */
+  .stages { display: grid; grid-template-columns: repeat(5, 1fr); gap: 8px; }
+  .stage { text-align: center; position: relative; padding-top: 26px; }
+  .stage::before {
+    content: ""; position: absolute; top: 8px; left: 50%; transform: translateX(-50%);
+    width: 15px; height: 15px; border-radius: 50%; background: var(--paper); border: 2px solid var(--line);
+  }
+  .stage:not(:last-child)::after {
+    content: ""; position: absolute; top: 15px; left: 50%; width: 100%; height: 2px; background: var(--line);
+  }
+  .stage.done::before { background: var(--teal); border-color: var(--teal); }
+  .stage.done:not(:last-child)::after { background: var(--teal); }
+  .stage.active::before { background: var(--blue); border-color: var(--blue); box-shadow: 0 0 0 5px rgba(59,130,246,.16); }
+  .stage.fail::before { background: var(--red); border-color: var(--red); }
+  .stage .t { font-size: 13px; font-weight: 600; }
+  .stage .d { font-size: 11px; color: var(--muted); margin-top: 3px; }
+
+  /* 进度条 */
+  .pbar-row { display: flex; align-items: center; gap: 14px; }
+  .pbar { flex: 1; height: 12px; background: #ede9e0; border-radius: 999px; overflow: hidden; }
+  .pbar > i {
+    display: block; height: 100%; width: 0; border-radius: 999px;
+    background: linear-gradient(90deg, var(--blue), var(--teal)); transition: width .5s ease;
+  }
+  .pct { font-size: 26px; font-weight: 800; min-width: 78px; text-align: right; font-variant-numeric: tabular-nums; }
+
+  /* 指标卡 */
+  .metrics { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; }
+  .metric { background: #faf8f3; border: 1.5px dashed var(--line); border-radius: 11px; padding: 13px 15px; }
+  .metric .k { font-size: 12px; color: var(--muted); }
+  .metric .v { font-size: 25px; font-weight: 800; margin-top: 4px; font-variant-numeric: tabular-nums; }
+  .metric .x { font-size: 11px; color: var(--muted); margin-top: 2px; }
+  .metric.hi .v { color: var(--teal); }
+
+  .cols { display: grid; grid-template-columns: 1.45fr 1fr; gap: 16px; }
+  .cols > .card { margin-bottom: 0; }
+
+  /* 曲线 */
+  svg.chart { width: 100%; height: 210px; display: block; }
+  .legend { display: flex; gap: 16px; font-size: 12px; color: var(--muted); margin-top: 6px; }
+  .legend span { display: inline-flex; align-items: center; gap: 6px; }
+  .legend i { width: 16px; height: 3px; border-radius: 2px; display: inline-block; }
+
+  /* 基因组 */
+  .genome { display: flex; flex-direction: column; gap: 8px; }
+  .locus { display: flex; align-items: center; justify-content: space-between; gap: 10px;
+           padding: 8px 11px; border: 1.5px solid var(--line); border-radius: 9px; font-size: 13px; }
+  .locus .name { color: var(--muted); font-size: 12px; }
+  .locus code { background: #eef5ff; color: #1d4ed8; padding: 2px 8px; border-radius: 6px; font-size: 12px; font-weight: 700; }
+
+  /* 门禁 */
+  .gate-box { border-radius: 11px; padding: 13px 15px; border: 1.5px solid var(--line); background: #faf8f3; font-size: 13px; }
+  .gate-box.ok { background: #f0fdf4; border-color: #bbf7d0; }
+  .gate-box.no { background: #fef2f2; border-color: #fecaca; }
+  .gate-box ul { margin: 8px 0 0; padding-left: 18px; color: #991b1b; }
+  .gate-scores { display: flex; gap: 18px; margin-top: 8px; font-size: 12px; color: var(--muted); }
+  .gate-scores b { color: var(--ink); font-size: 15px; }
+
+  /* 日志 */
+  .logs { max-height: 240px; overflow-y: auto; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 12px; line-height: 1.75; }
+  .logline { display: flex; gap: 12px; border-bottom: 1px dashed #eee9df; padding: 3px 0; }
+  .logline .ts { color: #9aa4b0; flex: none; }
+  .empty { color: var(--muted); font-size: 13px; padding: 8px 0; }
+  footer { text-align: center; color: #9aa4b0; font-size: 12px; margin-top: 22px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div>
+      <h1><span class="mark"></span>受控自我改进闭环 · 实时进度</h1>
+      <div class="sub" id="sub">等待进度数据…</div>
+    </div>
+    <div class="head-right">
+      <span class="badge" id="badge"><span class="dot"></span><span id="badgeText">连接中</span></span>
+      <button id="refreshBtn" title="立即刷新">↻ 刷新</button>
+    </div>
+  </header>
+
+  <div class="card">
+    <h2>阶段流程</h2>
+    <div class="stages" id="stages"></div>
+    <div class="pbar-row" style="margin-top:20px">
+      <div class="pbar"><i id="pbarFill"></i></div>
+      <div class="pct" id="pct">0%</div>
+    </div>
+  </div>
+
+  <div class="metrics">
+    <div class="metric"><div class="k">当前代数</div><div class="v" id="mGen">—</div><div class="x" id="mGenSub">共 — 代</div></div>
+    <div class="metric"><div class="k">已评估染色体</div><div class="v" id="mChrom">—</div><div class="x">基因指纹去重后</div></div>
+    <div class="metric"><div class="k">模型调用数</div><div class="v" id="mCalls">—</div><div class="x" id="mCallsSub">约 — 次上限</div></div>
+    <div class="metric hi"><div class="k">最优适应度</div><div class="v" id="mBest">—</div><div class="x" id="mBestSub">等待首代评估</div></div>
+  </div>
+
+  <div class="cols" style="margin-top:16px">
+    <div class="card">
+      <h2>适应度收敛曲线</h2>
+      <svg class="chart" id="chart" viewBox="0 0 600 210"></svg>
+      <div class="legend">
+        <span><i style="background:#0d9488"></i>最优 best</span>
+        <span><i style="background:#3b82f6"></i>均值 avg</span>
+        <span><i style="background:#d97706"></i>最差 worst</span>
+      </div>
+    </div>
+    <div class="card">
+      <h2>当前最优基因组</h2>
+      <div class="genome" id="genome"><div class="empty">等待首代评估…</div></div>
+      <h2 style="margin-top:20px">门禁与结论</h2>
+      <div class="gate-box" id="gate"><div class="empty">GA 完成后自动执行四道门禁</div></div>
+    </div>
+  </div>
+
+  <div class="card" style="margin-top:16px">
+    <h2>实时日志</h2>
+    <div class="logs" id="logs"><div class="empty">暂无日志</div></div>
+  </div>
+
+  <footer>每 2 秒自动加载 <code>static/ga-progress-data.js</code> · 数据写入失败不影响进化主链路</footer>
+</div>
+
+<script>
+const STAGE_DEFS = [
+  { key: 'init',       label: '启动',       desc: '加载评估集' },
+  { key: 'evolving',   label: 'GA 进化',    desc: '搜索提示词' },
+  { key: 'gate-tests', label: '回归门禁',   desc: '3 项测试' },
+  { key: 'gate-eval',  label: '分数门禁',   desc: '基线与候选' },
+  { key: 'result',     label: '晋升 / 驳回', desc: '审计落盘' },
+];
+const LOCUS_NAMES = {
+  role: '角色定位', tool_policy: '工具策略', format: '输出格式',
+  uncertainty: '不确定处理', brevity: '篇幅控制'
+};
+const STAGE_ORDER = ['init', 'evolving', 'gate-tests', 'gate-eval', 'result'];
+
+function esc(s) {
+  return String(s == null ? '' : s).replace(/[&<>"']/g, c =>
+    ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+
+function render() {
+  const d = window.GA_PROGRESS;
+  if (!d) return;
+  const p = d.progress || {};
+  const cfg = d.config || {};
+  const phase = d.phase || 'init';
+
+  document.getElementById('sub').textContent =
+    `会话 ${d.sessionId || '—'} · judge=${cfg.judge || '—'} · pop=${cfg.pop || '—'} · gen=${cfg.gen || '—'} · 评估集 ${cfg.cases || '—'} 题 · 已运行 ${fmtSec(p.elapsedSec || 0)}`;
+
+  const badge = document.getElementById('badge');
+  badge.className = 'badge ' + phase;
+  document.getElementById('badgeText').textContent = d.phaseLabel || phase;
+
+  // 阶段时间轴
+  let activeIdx = STAGE_ORDER.indexOf(phase === 'promoted' || phase === 'rejected' ? 'result' : phase);
+  if (activeIdx < 0) activeIdx = 0;
+  document.getElementById('stages').innerHTML = STAGE_DEFS.map((s, i) => {
+    let cls = '';
+    if (i < activeIdx) cls = 'done';
+    else if (i === activeIdx) cls = (phase === 'rejected') ? 'fail' : 'active';
+    return `<div class="stage ${cls}"><div class="t">${s.label}</div><div class="d">${s.desc}</div></div>`;
+  }).join('');
+
+  const pct = phase === 'promoted' || phase === 'rejected' ? 100 : Math.min(99, Number(p.pct || 0));
+  document.getElementById('pbarFill').style.width = pct + '%';
+  document.getElementById('pct').textContent = pct.toFixed(pct % 1 ? 1 : 0) + '%';
+
+  document.getElementById('mGen').textContent = (p.generation || 0) + ' / ' + (p.generations || cfg.gen || '—');
+  document.getElementById('mGenSub').textContent = '共 ' + (p.generations || cfg.gen || '—') + ' 代';
+  document.getElementById('mChrom').textContent = p.uniqueChromosomes || p.evaluatedChromosomes || 0;
+  document.getElementById('mCalls').textContent = p.modelCalls || 0;
+  document.getElementById('mCallsSub').textContent =
+    `约 ${p.estimatedCalls || '—'} 次上限` + (p.modelErrors ? ` · ${p.modelErrors} 次失败` : '');
+  const best = d.best || {};
+  document.getElementById('mBest').textContent = best.score != null ? Number(best.score).toFixed(4) : '—';
+  document.getElementById('mBestSub').textContent = best.avg != null ? `当代均值 ${Number(best.avg).toFixed(4)}` : '等待首代评估';
+
+  // 收敛曲线
+  drawChart(d.history || []);
+
+  // 基因组
+  const genome = best.genome || {};
+  const keys = Object.keys(genome);
+  document.getElementById('genome').innerHTML = keys.length
+    ? keys.map(k => `<div class="locus"><span class="name">${esc(LOCUS_NAMES[k] || k)}</span><code>${esc(genome[k])}</code></div>`).join('')
+    : '<div class="empty">等待首代评估…</div>';
+
+  // 门禁结果
+  const gate = d.gate;
+  const gateEl = document.getElementById('gate');
+  if (!gate) {
+    gateEl.className = 'gate-box';
+    gateEl.innerHTML = '<div class="empty">GA 完成后自动执行四道门禁（基因合法 / 回归测试 / 分数提升 ≥ 0.01 / 非 mock）</div>';
+  } else {
+    gateEl.className = 'gate-box ' + (gate.passed ? 'ok' : 'no');
+    let html = `<b>${gate.passed ? '✓ 门禁通过' : '✕ 门禁未通过'}</b>`;
+    if (gate.baseline != null || gate.candidate != null) {
+      html += `<div class="gate-scores"><span>基线 <b>${gate.baseline != null ? Number(gate.baseline).toFixed(4) : '—'}</b></span>` +
+              `<span>候选 <b>${gate.candidate != null ? Number(gate.candidate).toFixed(4) : '—'}</b></span></div>`;
+    }
+    if (d.result && d.result.promotedVersion != null) {
+      html += `<div style="margin-top:8px">线上已晋升 <b>v${esc(d.result.promotedVersion)}</b>（热加载生效，可 <code>rollback --to none</code> 撤销）</div>`;
+    }
+    if ((gate.reasons || []).length) {
+      html += '<ul>' + gate.reasons.map(r => `<li>${esc(r)}</li>`).join('') + '</ul>';
+    }
+    gateEl.innerHTML = html;
+  }
+
+  // 日志（最新在上）
+  const logs = d.log || [];
+  document.getElementById('logs').innerHTML = logs.length
+    ? logs.slice().reverse().map(l => `<div class="logline"><span class="ts">${esc(l.at)}</span><span>${esc(l.text)}</span></div>`).join('')
+    : '<div class="empty">暂无日志</div>';
+}
+
+function fmtSec(s) {
+  s = Math.round(Number(s) || 0);
+  if (s < 60) return s + '秒';
+  const m = Math.floor(s / 60), r = s % 60;
+  return m + '分' + (r < 10 ? '0' : '') + r + '秒';
+}
+
+function drawChart(history) {
+  const svg = document.getElementById('chart');
+  const pts = history.filter(h => h && h.best != null);
+  if (!pts.length) {
+    svg.innerHTML = '<text x="300" y="110" text-anchor="middle" fill="#9aa4b0" font-size="13">等待第一代评估结果…</text>';
+    return;
+  }
+  const W = 600, H = 210, L = 44, R = 14, T = 16, B = 30;
+  const iw = W - L - R, ih = H - T - B;
+  const all = pts.flatMap(p => [p.best, p.avg ?? p.best, p.worst ?? p.best]);
+  let lo = Math.min(...all), hi = Math.max(...all);
+  const pad = Math.max(0.02, (hi - lo) * 0.25);
+  lo = Math.max(0, lo - pad); hi = Math.min(1, hi + pad);
+  if (hi - lo < 0.01) hi = lo + 0.01;
+  const X = i => L + (pts.length === 1 ? iw / 2 : i * iw / (pts.length - 1));
+  const Y = v => T + ih - (v - lo) / (hi - lo) * ih;
+
+  let out = '';
+  for (let g = 0; g <= 4; g++) {
+    const v = lo + (hi - lo) * g / 4, y = Y(v);
+    out += `<line x1="${L}" y1="${y}" x2="${W-R}" y2="${y}" stroke="#ece7dd" stroke-dasharray="3 4"/>`;
+    out += `<text x="${L-8}" y="${y+4}" text-anchor="end" fill="#9aa4b0" font-size="11">${v.toFixed(2)}</text>`;
+  }
+  const series = [
+    { key: 'best', color: '#0d9488', w: 3 },
+    { key: 'avg', color: '#3b82f6', w: 2 },
+    { key: 'worst', color: '#d97706', w: 2 },
+  ];
+  for (const s of series) {
+    const coords = pts.map((p, i) => `${X(i).toFixed(1)},${Y(p[s.key] ?? p.best).toFixed(1)}`).join(' ');
+    out += `<polyline points="${coords}" fill="none" stroke="${s.color}" stroke-width="${s.w}" stroke-linecap="round" stroke-linejoin="round"/>`;
+    out += pts.map((p, i) => `<circle cx="${X(i).toFixed(1)}" cy="${Y(p[s.key] ?? p.best).toFixed(1)}" r="3.5" fill="${s.color}"/>`).join('');
+  }
+  out += pts.map((p, i) => `<text x="${X(i).toFixed(1)}" y="${H-8}" text-anchor="middle" fill="#6c7885" font-size="11">G${p.generation}</text>`).join('');
+  svg.innerHTML = out;
+}
+
+let seq = 0;
+function reload() {
+  const old = document.getElementById('progressScript');
+  if (old) old.remove();
+  const s = document.createElement('script');
+  s.id = 'progressScript';
+  s.src = './ga-progress-data.js?t=' + Date.now() + '-' + (++seq);
+  s.onload = render;
+  s.onerror = () => {
+    document.getElementById('badgeText').textContent = '等待进度数据';
+  };
+  document.head.appendChild(s);
+}
+document.getElementById('refreshBtn').onclick = reload;
+reload();
+setInterval(reload, 2000);
+</script>
+</body>
+</html>

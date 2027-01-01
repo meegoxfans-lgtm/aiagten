@@ -283,7 +283,8 @@ def load_cases() -> list[dict[str, Any]]:
 class Evaluator:
     """把一条染色体放到评估集上跑一遍，返回 0-1 的适应度。"""
 
-    def __init__(self, mode: str, cases: list[dict[str, Any]], concurrency: int = 4):
+    def __init__(self, mode: str, cases: list[dict[str, Any]], concurrency: int = 4,
+                 on_case: Callable[[int, bool], None] | None = None):
         self.mode = mode
         self.cases = cases
         self.concurrency = concurrency
@@ -292,6 +293,7 @@ class Evaluator:
         self._api_semaphore = asyncio.Semaphore(max(1, concurrency))
         self._evaluation_semaphore = asyncio.Semaphore(max(1, concurrency))
         self.calls = 0
+        self.on_case = on_case
 
     async def evaluate(self, chrom: Chromosome) -> tuple[float, dict[str, Any]]:
         fp = chrom.fingerprint()
@@ -311,15 +313,16 @@ class Evaluator:
                 self._inflight.pop(fp, None)
 
     async def _evaluate_uncached(self, chrom: Chromosome, fp: str) -> tuple[float, dict[str, Any]]:
-        async with self._evaluation_semaphore:
-            prompt = chrom.render()
-            if self.mode == "mock":
-                score, detail = self._mock(prompt, chrom)
-            else:
-                score, detail = await self._live(prompt)
-            detail["promptChars"] = len(prompt)
-            self._cache[fp] = (score, detail)
-            return score, detail
+        # 并发限制由 _live.run_case 内的 _evaluation_semaphore 统一控制；
+        # 这里不能再持同一信号量，否则多染色体并发评估会自死锁。
+        prompt = chrom.render()
+        if self.mode == "mock":
+            score, detail = self._mock(prompt, chrom)
+        else:
+            score, detail = await self._live(prompt)
+        detail["promptChars"] = len(prompt)
+        self._cache[fp] = (score, detail)
+        return score, detail
 
     # —— 模拟适应度：只验证引擎，分数无实际意义 ——
 
@@ -377,6 +380,8 @@ class Evaluator:
                         for tc in (getattr(msg, "tool_calls", None) or [])
                     ]
                     content = (msg.content or "").strip()
+                    if self.on_case:
+                        self.on_case(self.calls, False)
                     return {
                         "id": case.get("id", "?"),
                         "called": called,
@@ -384,6 +389,8 @@ class Evaluator:
                         "error": None,
                     }
                 except Exception as err:  # 单题失败不该拖垮整轮进化
+                    if self.on_case:
+                        self.on_case(self.calls, True)
                     return {
                         "id": case.get("id", "?"),
                         "called": [],
@@ -550,10 +557,15 @@ class GAConfig:
 
 
 async def evolve(cfg: GAConfig, cases: list[dict[str, Any]],
-                 on_generation: Callable[[dict[str, Any]], None] | None = None
+                 on_generation: Callable[[dict[str, Any]], None] | None = None,
+                 on_case: Callable[[int, bool], None] | None = None,
                  ) -> dict[str, Any]:
     rng = random.Random(cfg.seed)
-    evaluator = Evaluator(cfg.judge, cases, concurrency=max(1, int(os.getenv("PROMPT_GA_CONCURRENCY", "4"))))
+    evaluator = Evaluator(
+        cfg.judge, cases,
+        concurrency=max(1, int(os.getenv("PROMPT_GA_CONCURRENCY", "4"))),
+        on_case=on_case,
+    )
     started = time.time()
 
     # 初始种群：保守默认 + 随机个体，保证不劣于 baseline
