@@ -85,7 +85,7 @@ def gate_and_promote(report: dict[str, Any], *, profiles=workflow_store.PROFILES
         env = {**os.environ, 'WORKFLOW_DATA_DIR': directory, 'WORKFLOW_GATE_PROFILES': ','.join(required), 'PYTHONIOENCODING': 'utf-8'}
         failure = None
         try:
-            result = subprocess.run([sys.executable, str(ROOT / 'test_workflow.py')], cwd=ROOT, env=env,
+            result = subprocess.run([sys.executable, str(ROOT / 'tests' / 'test_workflow.py')], cwd=ROOT, env=env,
                                     capture_output=True, encoding='utf-8', errors='replace', timeout=timeout)
             if result.returncode:
                 failure = (result.stdout + '\n' + result.stderr)[-4000:]

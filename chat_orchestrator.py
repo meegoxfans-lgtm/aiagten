@@ -817,7 +817,7 @@ async def _execute_tool_with_retry(
     attempts = 0
     max_attempts = 2
 
-    # ── Hook: before_tool_call（同步快速，审计/否决）──
+    # ── Hook: before_tool_call（同步快速，审计/否决/高危门禁登记）──
     try:
         import turn_hooks
 
@@ -827,6 +827,26 @@ async def _execute_tool_with_retry(
         outcomes = turn_hooks.fire_before_tool_call(hook_ctx)
         if any(o.veto for o in outcomes):
             return json.dumps({"error": "该工具调用被钩子否决"}, ensure_ascii=False)
+        # 高危门禁：钩子已登记审批（快照 + SSE 卡片），这里等待用户决策
+        for o in outcomes:
+            approval_id = (o.detail or {}).get("approval_id")
+            if not approval_id:
+                continue
+            import approval_gate
+
+            decision = await approval_gate.await_decision(approval_id)
+            if decision.get("approved"):
+                lifecycle.write_chunk(create_recovering_chunk(
+                    f"高危操作「{tool_name}」已获用户批准，继续执行...",
+                    1, 1))
+                break
+            snapshot_id = (o.detail or {}).get("snapshot_id")
+            restore_hint = (
+                f"已拒绝执行。改前快照 {snapshot_id} 已生成，可一键还原。"
+                if snapshot_id else "已拒绝执行。")
+            return json.dumps(
+                {"error": f"高危操作被用户拒绝：{decision.get('reason', '')}。{restore_hint}"},
+                ensure_ascii=False)
     except Exception:  # noqa: BLE001 — 钩子故障不阻断主流程
         pass
 

@@ -117,19 +117,38 @@ const VizBoard: React.FC<Props> = ({ script, autoPlay = false }) => {
     [visible, script.kind],
   )
 
-  // 用 rough.js 手绘渲染（每次 step 变化重绘画布）
+  // 节点组跨步持久化：highlight 的弹簧缓动与 remove 的退场过渡都依赖元素不被重建
+  const nodeGroups = useRef(new Map<string, SVGGElement>())
+  const exitTimers = useRef(new Map<string, number>())
+  const lastPfReady = useRef(pfReady)
+
+  // 用 rough.js 手绘渲染（箭头每步重画；节点按 id diff 持久化以支持缓动过渡）
   useEffect(() => {
     const svg = svgRef.current
     if (!svg || !visible || !layout) return
-    while (svg.firstChild) svg.removeChild(svg.firstChild)
+
+    // perfect-freehand 晚于节点就绪时，整批重画一次（否则旧节点缺笔锋）
+    if (lastPfReady.current !== pfReady) {
+      lastPfReady.current = pfReady
+      nodeGroups.current.forEach((g) => g.remove())
+      nodeGroups.current.clear()
+    }
 
     const rc = getRough(svg)
-    const nodeMap = new Map(layout.nodes.map((n) => [n.id, n]))
+    const currentIds = new Set(layout.nodes.map((n) => n.id))
 
-    // ── 箭头（先画，位于节点下层）──
+    // ── 箭头层（每步重画，位于节点下层）──
+    let arrowLayer = svg.querySelector('g.viz-arrows') as SVGGElement | null
+    if (!arrowLayer) {
+      arrowLayer = document.createElementNS(SVG_NS, 'g')
+      arrowLayer.setAttribute('class', 'viz-arrows')
+      svg.appendChild(arrowLayer)
+    }
+    while (arrowLayer.firstChild) arrowLayer.removeChild(arrowLayer.firstChild)
+
     for (const e of visible.edges as VizEdge[]) {
-      const from = nodeMap.get(e.from)
-      const to = nodeMap.get(e.to)
+      const from = layout.nodes.find((n) => n.id === e.from)
+      const to = layout.nodes.find((n) => n.id === e.to)
       if (!from || !to) continue
       const [x1, y1, x2, y2] = edgeEnds(from, to)
       const color = vizColor(e.color).stroke
@@ -146,7 +165,7 @@ const VizBoard: React.FC<Props> = ({ script, autoPlay = false }) => {
       const line = pfLine || (rc
         ? rc.linearPath([[x1, y1], [x2, y2]], opts)
         : plainLine(x1, y1, x2, y2, color, e.dashed))
-      svg.appendChild(line)
+      arrowLayer.appendChild(line)
 
       // 箭头尖
       const angle = Math.atan2(y2 - y1, x2 - x1)
@@ -156,7 +175,7 @@ const VizBoard: React.FC<Props> = ({ script, autoPlay = false }) => {
       const p2 = [x2 - a * Math.cos(angle + 0.4), y2 - a * Math.sin(angle + 0.4)]
       ah.setAttribute('d', `M ${x2} ${y2} L ${p1[0]} ${p1[1]} L ${p2[0]} ${p2[1]} Z`)
       ah.setAttribute('fill', color)
-      svg.appendChild(ah)
+      arrowLayer.appendChild(ah)
 
       // send：沿箭头跑的小圆点
       if (e.send) {
@@ -168,7 +187,7 @@ const VizBoard: React.FC<Props> = ({ script, autoPlay = false }) => {
         motion.setAttribute('repeatCount', 'indefinite')
         motion.setAttribute('path', `M ${x1} ${y1} L ${x2} ${y2}`)
         dot.appendChild(motion)
-        svg.appendChild(dot)
+        arrowLayer.appendChild(dot)
       }
 
       // 箭头标签
@@ -179,66 +198,99 @@ const VizBoard: React.FC<Props> = ({ script, autoPlay = false }) => {
         t.setAttribute('text-anchor', 'middle')
         t.setAttribute('class', 'viz-edge-label')
         t.textContent = e.label
-        svg.appendChild(t)
+        arrowLayer.appendChild(t)
       }
     }
 
-    // ── 节点 ──
-    for (const n of layout.nodes) {
-      const { stroke, fill } = vizColor(n.color)
-      const isHi = visible!.highlight.includes(n.id)
-      // 高亮节点几何放大 18%，从普通节点里"跳"出来
-      const SCALE = 1.18
-      const drawn: LaidNode = isHi && n.type !== 'text'
-        ? { ...n, w: n.w * SCALE, h: n.h * SCALE, x: n.cx - (n.w * SCALE) / 2, y: n.cy - (n.h * SCALE) / 2 }
-        : n
-      // rough 只负责 hachure 填充；描边交给 perfect-freehand 画成带压感的笔迹
-      const usePf = pfReady && n.type !== 'text'
-      const common: any = {
-        stroke: usePf ? 'transparent' : stroke,
-        strokeWidth: isHi ? 3 : 2,
-        roughness: 1.2,
-        bowing: 1,
-        fill: n.type === 'text' ? 'transparent' : fill,
-        fillStyle: 'hachure',
-        hachureGap: 9,          // 填充更稀疏，给粗描边让出层次
-        fillWeight: 0.7,        // 斜线更细更淡
-        seed: hashSeed(n.id),
-      }
-      let shape: SVGElement
-      if (rc) {
-        if (drawn.type === 'ellipse') shape = rc.ellipse(drawn.cx, drawn.cy, drawn.w, drawn.h, common)
-        else if (drawn.type === 'diamond') shape = rc.polygon([[drawn.cx, drawn.y], [drawn.x + drawn.w, drawn.cy], [drawn.cx, drawn.y + drawn.h], [drawn.x, drawn.cy]], common)
-        else if (drawn.type === 'text') shape = rc.linearPath([[drawn.x + 8, drawn.cy], [drawn.x + drawn.w - 8, drawn.cy]], { ...common, strokeWidth: 1, roughness: 0.6 })
-        else shape = rc.rectangle(drawn.x, drawn.y, drawn.w, drawn.h, common)
-      } else {
-        shape = plainNode(drawn, stroke, fill)
-      }
-      shape.classList.add('viz-node-shape')
-      if (isHi) shape.classList.add('viz-highlight')
-      svg.appendChild(shape)
+    // ── 节点层（按 id diff：新建 / 高亮切换 / 退场）──
+    let nodeLayer = svg.querySelector('g.viz-nodes') as SVGGElement | null
+    if (!nodeLayer) {
+      nodeLayer = document.createElementNS(SVG_NS, 'g')
+      nodeLayer.setAttribute('class', 'viz-nodes')
+      svg.appendChild(nodeLayer)
+    }
 
-      // perfect-freehand 笔锋描边（闭合轮廓，笔迹首尾自然收笔）
-      if (usePf) {
-        const outline = nodeOutlinePoints(drawn)
-        if (outline) {
-          const pf = pfStroke(outline, stroke, true, isHi ? 5.2 : 4.2)
-          if (pf) {
-            if (isHi) pf.classList.add('viz-highlight')
-            svg.appendChild(pf)
+    // 1. 退场：上一帧有、本帧没有 → viz-exit 淡出 240ms 再真删（不是立即卸载）
+    for (const [id, g] of Array.from(nodeGroups.current.entries())) {
+      if (currentIds.has(id) || exitTimers.current.has(id)) continue
+      g.classList.remove('viz-node-hi')
+      g.classList.add('viz-exit')
+      const timer = window.setTimeout(() => {
+        g.remove()
+        nodeGroups.current.delete(id)
+        exitTimers.current.delete(id)
+      }, 260)
+      exitTimers.current.set(id, timer)
+    }
+
+    // 2. 新建 / 高亮切换（元素持久 → CSS transition 才生效）
+    for (const n of layout.nodes) {
+      const isHi = visible!.highlight.includes(n.id)
+      let g = nodeGroups.current.get(n.id)
+      if (!g) {
+        const { stroke, fill } = vizColor(n.color)
+        g = document.createElementNS(SVG_NS, 'g')
+        g.setAttribute('class', 'viz-node')
+        // 几何按普通尺寸绘制，高亮放大交给 CSS transform（弹簧缓动）
+        const usePf = pfReady && n.type !== 'text'
+        const common: any = {
+          stroke: usePf ? 'transparent' : stroke,
+          strokeWidth: 2,
+          roughness: 1.2,
+          bowing: 1,
+          fill: n.type === 'text' ? 'transparent' : fill,
+          fillStyle: 'hachure',
+          hachureGap: 9,          // 填充更稀疏，给粗描边让出层次
+          fillWeight: 0.7,        // 斜线更细更淡
+          seed: hashSeed(n.id),
+        }
+        let shape: SVGElement
+        if (rc) {
+          if (n.type === 'ellipse') shape = rc.ellipse(n.cx, n.cy, n.w, n.h, common)
+          else if (n.type === 'diamond') shape = rc.polygon([[n.cx, n.y], [n.x + n.w, n.cy], [n.cx, n.y + n.h], [n.x, n.cy]], common)
+          else if (n.type === 'text') shape = rc.linearPath([[n.x + 8, n.cy], [n.x + n.w - 8, n.cy]], { ...common, strokeWidth: 1, roughness: 0.6 })
+          else shape = rc.rectangle(n.x, n.y, n.w, n.h, common)
+        } else {
+          shape = plainNode(n, stroke, fill)
+        }
+        shape.classList.add('viz-node-shape')
+        g.appendChild(shape)
+
+        // perfect-freehand 笔锋描边（闭合轮廓，笔迹首尾自然收笔）
+        if (usePf) {
+          const outline = nodeOutlinePoints(n)
+          if (outline) {
+            const pf = pfStroke(outline, stroke, true, 4.2)
+            if (pf) g.appendChild(pf)
           }
         }
-      }
 
-      const t = document.createElementNS(SVG_NS, 'text')
-      t.setAttribute('x', String(n.cx))
-      t.setAttribute('y', String(n.cy + (n.type === 'text' ? -8 : 6)))
-      t.setAttribute('text-anchor', 'middle')
-      t.setAttribute('class', isHi ? 'viz-node-label viz-node-label-hi' : 'viz-node-label')
-      t.textContent = n.label
-      svg.appendChild(t)
+        const t = document.createElementNS(SVG_NS, 'text')
+        t.setAttribute('x', String(n.cx))
+        t.setAttribute('y', String(n.cy + (n.type === 'text' ? -8 : 6)))
+        t.setAttribute('text-anchor', 'middle')
+        t.setAttribute('class', 'viz-node-label')
+        t.textContent = n.label
+        g.appendChild(t)
+
+        nodeLayer.appendChild(g)
+        nodeGroups.current.set(n.id, g)
+      }
+      // 高亮切换：几何节点整组弹簧放大；text 节点只放大文字
+      g.classList.toggle('viz-node-hi', isHi && n.type !== 'text')
+      const label = g.querySelector('text')
+      if (label) label.classList.toggle('viz-node-label-hi', isHi)
     }
   }, [visible, layout, pfReady])
+
+  // 卸载清理：取消退场计时器
+  useEffect(
+    () => () => {
+      exitTimers.current.forEach((t) => window.clearTimeout(t))
+      nodeGroups.current.clear()
+    },
+    [],
+  )
 
   if (!validation.ok) {
     return (

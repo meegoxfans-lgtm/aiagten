@@ -1,5 +1,8 @@
 """工具模块 - 注册所有工具到全局注册表"""
 
+import os
+from pathlib import Path
+
 from .calculator import register as register_calculator
 from .datetime_tool import register as register_datetime
 from .text_transform import register as register_text_transform
@@ -12,6 +15,7 @@ from .local_text_read import register as register_local_text_read
 from .list_files import register as register_list_files
 from .drawcast import register as register_drawcast
 from .harness_control import register as register_harness_control
+from .feishu_local_files import register as register_feishu_local_files
 
 from tool_registry import tool_registry
 from skill_registry import skill_registry, SkillMeta
@@ -32,16 +36,46 @@ def register_all_tools():
     register_list_files()
     register_drawcast()
     register_harness_control()
+    register_feishu_local_files()
 
-    # 飞书普通问答只使用只读工具，不暴露本地文件或状态修改。
-    skill_registry.register(SkillMeta(
-        id="feishu-chat", name="飞书问答", description="本人私聊的文字问答",
-        system_prompt="你是飞书私聊问答助手。用简洁的纯文本回答；不确定时说明，不声称执行过操作。",
-        tool_names=["calculator", "datetime", "unit_convert", "get_weather", "web_search"],
+    skill_registry.register(_feishu_chat_skill())
+    skill_registry.register(_utility_skill())
+    skill_registry.register(_reader_skill())
+    skill_registry.register(_video_skill())
+
+
+def _fs_enabled() -> bool:
+    """Read only this flag from .env when import order precedes load_dotenv."""
+    value = os.getenv("FEISHU_FS_ENABLED")
+    if value is None:
+        from dotenv import dotenv_values
+        value = dotenv_values(Path(__file__).resolve().parent.parent / ".env").get("FEISHU_FS_ENABLED")
+    return value == "1"
+
+
+def _feishu_chat_skill() -> SkillMeta:
+    """飞书问答只使用只读工具；本地文件咨询默认关闭，由 FEISHU_FS_ENABLED=1 显式开启。"""
+    tool_names = ["calculator", "datetime", "unit_convert", "get_weather", "web_search"]
+    prompt = "你是飞书私聊问答助手。用简洁的纯文本回答；不确定时说明，不声称执行过操作。"
+    if _fs_enabled():
+        tool_names += ["feishu_list_files", "feishu_read_file", "feishu_search_files"]
+        prompt += (
+            "你可以只读查询本机项目目录：询问目录结构时用 feishu_list_files，"
+            "查看具体文件内容时用 feishu_read_file，按关键词定位代码或文档时用 feishu_search_files。"
+            "路径统一使用项目根目录内的相对路径；只依据工具返回的真实内容作答，不臆造文件路径或内容，"
+            "不执行任何命令、不修改文件，也不回答允许目录之外的内容。"
+        )
+    return SkillMeta(
+        id="feishu-chat", name="飞书问答",
+        description="本人私聊与白名单群聊的文字问答",
+        system_prompt=prompt,
+        tool_names=tool_names,
         output_policy="concise-utility", result_policy="tool-first",
-    ))
-    # 注册技能
-    skill_registry.register(SkillMeta(
+    )
+
+
+def _utility_skill() -> SkillMeta:
+    return SkillMeta(
         id="utility-skill",
         name="实用工具",
         description="提供计算器、日期时间、单位换算与 Personal Agent 提醒规则定制能力",
@@ -58,9 +92,11 @@ def register_all_tools():
         tags=["utility", "calculator", "datetime", "weather"],
         fallback_policy="direct-answer",
         default=True,
-    ))
+    )
 
-    skill_registry.register(SkillMeta(
+
+def _reader_skill() -> SkillMeta:
+    return SkillMeta(
         id="reader-skill",
         name="信息读取",
         description="提供本地文件读取、网页浏览等信息获取能力",
@@ -75,9 +111,11 @@ def register_all_tools():
         routing_hints=["文件", "读取", "浏览", "查看", "内容"],
         tags=["reader", "file", "web", "information"],
         fallback_policy="skip-capability",
-    ))
+    )
 
-    skill_registry.register(SkillMeta(
+
+def _video_skill() -> SkillMeta:
+    return SkillMeta(
         id="video-skill",
         name="白板视频",
         description="生成带旁白的白板讲解视频（drawcast 动画）",
@@ -93,7 +131,7 @@ def register_all_tools():
         routing_hints=["视频", "画板", "动画", "讲解视频", "演示", "drawcast"],
         tags=["video", "drawcast", "media", "animation"],
         fallback_policy="direct-answer",
-    ))
+    )
 
 
 # 导入时自动注册

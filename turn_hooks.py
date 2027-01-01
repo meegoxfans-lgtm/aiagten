@@ -13,6 +13,8 @@ Automations（宏观后台任务）。本模块补齐前者：在每个 Turn 的
 内置钩子：
 - audit          before/after_tool_call：工具调用写审计日志 + 事件总线
 - syntax_check   after_file_edit：对 .py 内容做 compile() 语法校验
+- high_risk_gate before_tool_call：高危写操作门禁（分级拦截 + 自动快照
+                 + SSE 推送审批卡 + 等待允许/拒绝 + 一键还原）
 - memory_refine  on_turn_complete：从本轮对话本地提炼候选（pending，待用户确认）
 - fts_refresh    on_turn_complete：幂等刷新 wiki_memory_fts 索引
 
@@ -94,7 +96,7 @@ def is_enabled(hook_id: str) -> bool:
 
 def list_hooks() -> list[dict[str, Any]]:
     """全部钩子及其开关（管理 API 用）。"""
-    builtin = ["audit", "syntax_check", "memory_refine", "fts_refresh"]
+    builtin = ["audit", "syntax_check", "high_risk_gate", "memory_refine", "fts_refresh"]
     cfg = _load_config()
     return [{"id": hid, "enabled": cfg.get(hid, {}).get("enabled", True),
              "builtin": True} for hid in builtin]
@@ -102,7 +104,7 @@ def list_hooks() -> list[dict[str, Any]]:
 
 def set_enabled(hook_id: str, enabled: bool) -> bool:
     """写配置并立即失效缓存。返回该钩子是否存在。"""
-    if hook_id not in {"audit", "syntax_check", "memory_refine", "fts_refresh"}:
+    if hook_id not in {"audit", "syntax_check", "high_risk_gate", "memory_refine", "fts_refresh"}:
         return False
     cfg = _load_config()
     cfg[hook_id] = {"enabled": bool(enabled)}
@@ -142,6 +144,29 @@ def _hook_audit_after(ctx: HookContext) -> HookOutcome:
     except OSError:
         pass
     return HookOutcome("audit")
+
+
+def _hook_high_risk_gate(ctx: HookContext) -> HookOutcome:
+    """高危写操作门禁：只读放行；写文件/终端/删除类自动快照 + 登记审批。
+
+    登记结果挂在 detail.approval_id 上，由编排器（async 上下文）调用
+    approval_gate.await_decision 等待用户「允许/拒绝」——钩子本身保持同步快速。
+    """
+    try:
+        import approval_gate
+
+        if not approval_gate.is_gated(ctx.tool_name, ctx.tool_args):
+            return HookOutcome("high_risk_gate", detail={"level": "read"})
+        rec = approval_gate.request_approval(
+            ctx.session_id, ctx.tool_name, ctx.tool_args)
+        if rec is None:
+            return HookOutcome("high_risk_gate", detail={"level": "read"})
+        return HookOutcome("high_risk_gate", detail={
+            "level": rec["risk"], "approval_id": rec["approval_id"],
+            "snapshot_id": rec["snapshot_id"], "targets": rec["targets"],
+        })
+    except Exception as exc:  # noqa: BLE001 — 门禁故障不阻断主流程
+        return HookOutcome("high_risk_gate", error=str(exc))
 
 
 def _hook_syntax_check(ctx: HookContext) -> HookOutcome:
@@ -198,7 +223,7 @@ def _hook_fts_refresh(ctx: HookContext) -> HookOutcome:
 
 # ─── 生命周期点 ──────────────────────────────────────────
 
-_BEFORE_HOOKS = {"audit": _hook_audit_before}
+_BEFORE_HOOKS = {"audit": _hook_audit_before, "high_risk_gate": _hook_high_risk_gate}
 _AFTER_HOOKS = {"audit": _hook_audit_after}
 _FILE_HOOKS = {"syntax_check": _hook_syntax_check}
 _TURN_HOOKS = {"memory_refine": _hook_memory_refine, "fts_refresh": _hook_fts_refresh}

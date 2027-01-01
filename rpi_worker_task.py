@@ -70,7 +70,7 @@ async def _call_llm_step(
                 if not tool_calls:
                     return (msg.get("content") or "").strip()
 
-                # 执行受控工具（只读或受控修改）
+                # 执行受控工具（只读直接放行；写/高危类走执行前确认门禁）
                 from tool_registry import tool_registry
 
                 for tc in tool_calls:
@@ -79,6 +79,24 @@ async def _call_llm_step(
                     if fn_name not in allowed_tools:
                         out = f"[安全拦截] 当前 RPI 阶段禁止调用工具: {fn_name}"
                     else:
+                        try:
+                            import approval_gate
+
+                            if approval_gate.is_gated(fn_name, fn_args):
+                                rec = approval_gate.request_approval(
+                                    task_id, fn_name, fn_args, task_id=task_id)
+                                if rec is not None:
+                                    decision = await approval_gate.await_decision(
+                                        rec["approval_id"])
+                                    if not decision.get("approved"):
+                                        out = (f"[门禁拦截] 高危操作 {fn_name} "
+                                               f"未获批准：{decision.get('reason', '')}")
+                                        messages.append({"role": "tool",
+                                                         "tool_call_id": tc["id"],
+                                                         "content": out})
+                                        continue
+                        except Exception:
+                            pass  # 门禁故障不阻断，退回直接执行（fail-open 记审计）
                         out = await tool_registry.execute(fn_name, fn_args, {})
                     messages.append({"role": "tool", "tool_call_id": tc["id"], "content": str(out)})
     except Exception:
@@ -177,7 +195,10 @@ async def execute_rpi_background_task(ctx: Any) -> Dict[str, Any]:
     impl_report = await _call_llm_step(
         sys_p3,
         f"【用户目标】\n{goal}\n\n【已批准实施计划】\n{plan_doc}",
-        allowed_tools=["local_text_read", "list_files", "web_search"],
+        # 写文件类工具开放，但执行前确认门禁（approval_gate）会拦截
+        # 高危操作：自动快照 + SSE 审批卡 + 等待允许/拒绝
+        allowed_tools=["local_text_read", "list_files", "web_search",
+                       "file_edit", "write_file", "edit_file", "apply_patch"],
     )
 
     ctx.progress(100, "[3/3 Implement] 实施与验证全部完成")

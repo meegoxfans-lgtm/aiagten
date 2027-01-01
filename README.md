@@ -534,7 +534,17 @@ python harness_sensor.py watch --clipboard --log ./app.log --interval 3
 
 保持本机 Chat API 运行，设置 `FEISHU_CHAT_ENABLED=1`、`FEISHU_SYNC_DM_TEXT=0`，然后重启飞书网关。网关仅请求 `127.0.0.1`，默认端口为 `8000`（可用 `FEISHU_CHAT_PORT` 修改）。给机器人发「南宁有什么好吃的？」即可提问，普通问答串行处理；发送「帮助」仍可查看原有任务指令。
 
-问答只接收配置的本人私聊文字，独立于网页聊天，不同步到 Harness 事件列表。普通问答复用 Chat 已配置的模型与有限的查询工具（计算、时间、单位换算、天气、网页搜索）；若模型或搜索使用外部服务，相关消息上下文或搜索词可能发往这些服务。普通问答不访问本地文件、不运行命令或工作流、不调用 MCP。请勿发送密钥或其他敏感内容。
+问答只接收配置的本人私聊文字，独立于网页聊天，不同步到 Harness 事件列表。普通问答复用 Chat 已配置的模型与有限的查询工具（计算、时间、单位换算、天气、网页搜索）；若模型或搜索使用外部服务，相关消息上下文或搜索词可能发往这些服务。默认不访问本地文件、不运行命令或工作流、不调用 MCP；需要咨询本机项目文件时按下面「本地项目文件只读咨询」显式开启。请勿发送密钥或其他敏感内容。
+
+### 本地项目文件只读咨询
+
+设置 `FEISHU_FS_ENABLED=1` 并重启本机 Chat API（工具白名单在服务启动时确定），飞书问答即可用三个只读工具咨询 `FEISHU_FS_ROOT`（默认 `new-agten` 项目目录，本仓库已设为 `D:/langai/new-agten`）下的内容：
+
+- `feishu_list_files`：列出目录结构（相对路径）
+- `feishu_read_file`：读取指定文本文件（最多 512KB、正文截取前 12000 字符）
+- `feishu_search_files`：按关键词在文本文件中检索片段
+
+只允许相对路径与文本类扩展名；拒绝 `..` 路径遍历、绝对路径、隐藏文件、符号链接越界，以及 `.env*`、`*.key`/`*.pem`、`data/`、`node_modules/`、`.git/`、`outputs/`、`dist/`、`*.sqlite3`/`*.db`/`*.bin` 等敏感或二进制内容；返回正文与搜索片段还会对常见密钥模式做 `[REDACTED]` 脱敏。仅限读取，不提供任何写入、删除或命令执行。该能力只挂在 `feishu-chat` 技能上，不改变网页聊天的工具集。
 
 ### 把飞书私聊文本同步到 Harness
 
@@ -668,6 +678,69 @@ python harness_sensor.py watch --clipboard --log ./app.log --interval 3
 ### GET /api/health
 
 健康检查。
+
+## 项目结构
+
+根目录只保留核心运行服务；测试与脚本分别归入 `tests/`、`scripts/`，`pytest.ini` 支持一键全量回归。
+
+```
+new-agten/
+├── app.py                    # FastAPI 入口（路由聚合 + 静态资源）
+├── chat_orchestrator.py      # 聊天编排：RDM 快路径 → system2 → 工具循环
+├── chat_service.py           # NDJSON 流式聊天服务
+├── chat_session.py           # 会话状态与模型调用
+├── task_queue.py             # 后台任务队列 + SQLite WAL outbox（event_bus 实例所在）
+├── event_bus.py              # system_events 事件总线（SSE 增量推送）
+├── event_sourcing.py         # 事件溯源
+├── worker.py                 # 独立 worker 进程（长任务执行）
+├── rpi_worker_task.py        # RPI 三阶段长任务（Research → Plan → 审批门 → Implement）
+├── approval_gate.py         # 高危执行动作门禁：风险分级 + 快照备份 + 跨进程审批
+├── turn_hooks.py             # 工具调用钩子链（audit / high_risk_gate / syntax_check…）
+├── rpc_channel.py            # RPC 通道
+├── feishu_gateway.py         # 飞书本人私聊网关（回执 / 文本同步 / 私聊问答）
+├── coach_agent.py           # 渐进陪练教练
+├── evolution.py              # 受控自我改进总控 CLI
+├── evolution_base.py         # 进化底座（原子写 / 锁）
+├── workflow_engine.py        # 受限工作流执行引擎
+├── workflow_store.py         # 工作流存储（版本化 + 回滚）
+├── workflow_improve.py       # Pareto 搜索 +门禁晋升
+├── rdm.py / rdm_store.py     # 递归决策模型 + 配置存储
+├── rdm_ga.py / rdm_improve.py / rdm_regress.py   # RDM 调参闭环
+├── rdm_semantic.py / slot_extract.py             # 端侧语义层与槽位抽取
+├── wiki_recall.py            # 个人 Wiki 召回（system2 提示尾部注入）
+├── rag_eval.py / lc_rag.py / kb_qa.py           # RAG 评测与检索
+├── knowledge_base.py / chroma_store.py / embedding.py   # 向量库与嵌入
+├── sqlite_store.py / feishu_store.py / prompt_store.py # 各存储域
+├── harness.py / harness_replay.py / harness_sensor.py  # Harness 工作台与回放
+├── agent_runtime.py / tool_runtime.py / tool_registry.py  # Agent 与工具运行时
+├── interrupt_stack.py / thread_state.py          # 插话栈与会话线程状态
+├── mcp_client.py / mcp_loader.py                  # MCP 客户端
+├── deepseek.py / llm 相关                         # LLM 接入
+├── validators.py / web_fallback.py                # 校验与兜底
+├── config.py / database.py / main.py             # 基础设施
+│
+├── tests/                    # 32 个测试（pytest 一键回归：python -m pytest）
+│   ├── conftest.py           # 自执行脚本兼容层 + 需服务脚本排除
+│   ├── test_approval_gate.py # 高危门禁单元测试
+│   ├── test_evolution.py      # 进化晋升/回滚（subprocess CLI 回归）
+│   ├── test_wiki_recall.py / test_rdm_*.py       # 召回与 RDM 族
+│   └── …                     # 其余 test_*.py（单元 + 需服务的 e2e 脚本）
+│
+├── scripts/                  # 基准与演示（不入回归链路）
+│   ├── benchmark_harness_phase2.py / benchmark_rdm_train.py / benchmark_wiki_train.py
+│   └── demo_run.py / rdm_demo.py / rdm_open_compare.py / run_final_test.py
+│
+├── docs/                     # 设计文档与版本方案（images/ 含 RPI UML 图）
+├── data/                     # SQLite 库、快照（approval_gate 备份）、评测战报
+├── frontend/                 # React/Vite 前端（构建产物输出到 static/dist）
+└── static/                  # 静态资源（harness.html、tool-approval.js 等）
+```
+
+一键回归：
+
+```bash
+python -m pytest        # pytest.ini 已配置 pythonpath=. + testpaths=tests
+```
 
 ## License
 

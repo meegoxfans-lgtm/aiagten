@@ -56,7 +56,7 @@ export default function App() {
     const [sidebarCollapsed, setSidebarCollapsed] = useState(false)
     const [panelCollapsed, setPanelCollapsed] = useState(true)
     // 提问大纲
-    const [outlineCollapsed, setOutlineCollapsed] = useState(false)
+    const [outlineCollapsed, setOutlineCollapsed] = useState(true)
     const [outlineActive, setOutlineActive] = useState(-1)
     const [jumpTarget, setJumpTarget] = useState<{ msgIndex: number; nonce: number } | null>(null)
     const jumpNonce = useRef(0)
