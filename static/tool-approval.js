@@ -28,9 +28,11 @@
             '.tool-approval-actions button:disabled{opacity:.55;cursor:default}',
             '.btn-approve{background:#4b607c;border-color:#4b607c;color:#fff}',
             '.btn-deny{border-color:#bd5235;color:#a34430}',
-            '.tool-approval-done{margin:8px 0 0;font-size:11px;font-weight:600}',
+            '.tool-approval-done{margin:8px 0 0;font-size:11px;font-weight:600;display:flex;align-items:center;justify-content:space-between;gap:8px}',
             '.tool-approval-done.is-ok{color:#3d7a56}',
             '.tool-approval-done.is-deny{color:#a34430}',
+            '.tool-approval-done .tool-approval-dismiss{border:0;background:transparent;color:inherit;font-size:14px;cursor:pointer;line-height:1;opacity:.6}',
+            '.tool-approval-done .tool-approval-dismiss:hover{opacity:1}',
         ].join('')
         document.head.appendChild(style)
     }
@@ -107,10 +109,13 @@
                   card.querySelectorAll('button').forEach(function (b) { b.disabled = true })
                   var note = document.createElement('p')
                   note.className = 'tool-approval-done ' + (approved ? 'is-ok' : 'is-deny')
-                  note.textContent = approved ? '已批准，后台继续执行。' : '已拒绝执行。'
+                  note.innerHTML = (approved ? '已批准，后台继续执行。' : '已拒绝执行。') +
+                    '<button class="tool-approval-dismiss" title="关闭">×</button>'
+                  note.querySelector('.tool-approval-dismiss').onclick = function () { card.remove() }
                   card.querySelector('.tool-approval-actions').appendChild(note)
                   var restoreBtn = card.querySelector('.btn-restore')
                   if (restoreBtn) restoreBtn.hidden = false
+                  setTimeout(function () { if (card.parentNode) card.remove() }, 8000)
               }
           })
           .catch(function () { /* 静默：SSE 侧还会收到 decided 事件 */ })
@@ -140,10 +145,13 @@
         card.querySelectorAll('button').forEach(function (b) { b.disabled = true })
         var note = document.createElement('p')
         note.className = 'tool-approval-done ' + (payload.approved ? 'is-ok' : 'is-deny')
-        note.textContent = payload.approved ? '已批准，后台继续执行。' : '已拒绝执行。'
+        note.innerHTML = (payload.approved ? '已批准，后台继续执行。' : '已拒绝执行。') +
+          '<button class="tool-approval-dismiss" title="关闭">×</button>'
+        note.querySelector('.tool-approval-dismiss').onclick = function () { card.remove() }
         card.querySelector('.tool-approval-actions').appendChild(note)
         var restoreBtn = card.querySelector('.btn-restore')
         if (restoreBtn) restoreBtn.hidden = false
+        setTimeout(function () { if (card.parentNode) card.remove() }, 8000)
     }
 
     // 刷新恢复：挂载时拉取未决策审批
