@@ -88,6 +88,9 @@ class FakeSession:
     def get_skill_id(self):
         return "utility-skill"
 
+    def get_allowed_tool_names(self):
+        return ["load_skill"]
+
     def get_system_prompt(self):
         return "你是语音助手，简洁回答。"
 

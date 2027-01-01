@@ -110,7 +110,8 @@ async def evaluate_prompt(genome: dict[str, str], judge: str, cases: list[dict[s
 
 
 def _compact_detail(detail: dict[str, Any]) -> dict[str, Any]:
-    keys = ("mode", "toolAcc", "notoolAcc", "refusalAcc", "clarifyAcc", "formatAcc", "errors", "promptChars", "cached")
+    keys = ("mode", "toolAcc", "notoolAcc", "refusalAcc", "clarifyAcc", "formatAcc",
+            "errors", "promptChars", "cached", "retries", "rateLimitHits", "minInterval")
     return {k: detail[k] for k in keys if k in detail}
 
 
@@ -175,7 +176,9 @@ async def gate_candidate(
     result["candidate"] = {"genome": dict(genome), "score": cand_score, "detail": _compact_detail(cand_detail)}
 
     if int(cand_detail.get("errors", 0) or 0) > 0:
-        result["reasons"].append(f"候选评估出现 {cand_detail.get('errors')} 条错误")
+        err_count = int(cand_detail.get("errors", 0) or 0)
+        hint = "（含 API 限流 429，建议稍后重试或降低 PROMPT_GA_CONCURRENCY）" if int(cand_detail.get("rateLimitHits", 0) or 0) > 0 else ""
+        result["reasons"].append(f"候选评估出现 {err_count} 条错误{hint}")
     if cand_score + 1e-9 < base_score + min_delta:
         result["reasons"].append(
             f"评估分数未达晋升门槛：候选 {cand_score:.4f}，当前 {base_score:.4f}，要求至少提升 {min_delta:.4f}"

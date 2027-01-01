@@ -294,6 +294,55 @@ class Evaluator:
         self._evaluation_semaphore = asyncio.Semaphore(max(1, concurrency))
         self.calls = 0
         self.on_case = on_case
+        # 自适应限流：撞到 429 时退避重试并放慢节奏，成功后缓慢恢复
+        self._base_interval = max(0.0, float(os.getenv("PROMPT_GA_MIN_INTERVAL", "0.35")))
+        self._min_interval = self._base_interval
+        self._max_interval = max(self._base_interval, float(os.getenv("PROMPT_GA_MAX_INTERVAL", "8")))
+        self._max_retries = max(0, int(os.getenv("PROMPT_GA_RATE_RETRIES", "5")))
+        self._throttle_lock = asyncio.Lock()
+        self._last_request = 0.0
+        self.retries = 0
+        self.rate_limit_hits = 0
+
+    async def _throttle(self) -> None:
+        """按自适应最小间隔平滑请求，避免突发打满上游 RPM 配额。"""
+        if self._min_interval <= 0:
+            return
+        async with self._throttle_lock:
+            wait = self._last_request + self._min_interval - time.monotonic()
+            if wait > 0:
+                await asyncio.sleep(wait)
+            self._last_request = time.monotonic()
+
+    @staticmethod
+    def _is_rate_limit(err: Exception) -> bool:
+        text = str(err).lower()
+        return (
+            getattr(err, "status_code", None) == 429
+            or "429" in text
+            or "rpm exhausted" in text
+            or "quota_exceeded" in text
+            or "rate_limit" in text
+        )
+
+    async def _chat_with_retry(self, chat_completion: Callable[..., Any], kwargs: dict[str, Any]) -> Any:
+        """429 配额错误走指数退避重试，其余错误立即上抛。"""
+        for attempt in range(self._max_retries + 1):
+            await self._throttle()
+            try:
+                resp = await asyncio.wait_for(chat_completion(**kwargs), timeout=90)
+                # 成功后缓慢恢复节奏
+                self._min_interval = max(self._base_interval, self._min_interval * 0.97)
+                return resp
+            except Exception as err:
+                if self._is_rate_limit(err) and attempt < self._max_retries:
+                    self.retries += 1
+                    self.rate_limit_hits += 1
+                    delay = min(30.0, 1.5 * (2 ** attempt)) * (0.8 + 0.4 * random.random())
+                    self._min_interval = min(self._max_interval, max(self._min_interval * 1.4, delay / 2))
+                    await asyncio.sleep(delay)
+                    continue
+                raise
 
     async def evaluate(self, chrom: Chromosome) -> tuple[float, dict[str, Any]]:
         fp = chrom.fingerprint()
@@ -362,18 +411,15 @@ class Evaluator:
             async with self._evaluation_semaphore:
                 self.calls += 1
                 try:
-                    resp = await asyncio.wait_for(
-                        chat_completion(
-                            messages=[
-                                {"role": "system", "content": prompt},
-                                {"role": "user", "content": user_content},
-                            ],
-                            tools=specs or None,
-                            temperature=0.0,
-                            max_tokens=400,
-                        ),
-                        timeout=90,
-                    )
+                    resp = await self._chat_with_retry(chat_completion, {
+                        "messages": [
+                            {"role": "system", "content": prompt},
+                            {"role": "user", "content": user_content},
+                        ],
+                        "tools": specs or None,
+                        "temperature": 0.0,
+                        "max_tokens": 400,
+                    })
                     msg = resp.choices[0].message
                     called = [
                         tc.function.name
@@ -400,6 +446,9 @@ class Evaluator:
 
         results = await asyncio.gather(*(run_case(c) for c in self.cases))
         score, detail = self._score_results(results)
+        detail["retries"] = self.retries
+        detail["rateLimitHits"] = self.rate_limit_hits
+        detail["minInterval"] = round(self._min_interval, 2)
 
         if self.mode == "llm":
             judged = await self._judge_all(results)
