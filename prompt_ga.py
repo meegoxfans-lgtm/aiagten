@@ -68,6 +68,7 @@ LOCI: dict[str, list[Allele]] = {
         Allele("must", "数学计算、日期时间、单位换算、天气查询必须调用工具，禁止自行推算；工具返回什么就以什么为准。"),
         Allele("lazy", "只有在用户明确要求精确数值时才调用工具，其余情况直接回答。"),
         Allele("explain", "需要工具时先说明打算查什么，再调用工具，拿到结果后复述关键数据。"),
+        Allele("verify", "涉及精确数值、实时信息或外部事实时，必须先调用工具再作答，并核对工具结果的日期、单位与来源；工具没有返回有效结果就直说没查到，绝不编造。"),
     ],
     "format": [
         Allele("plain", "回答保持简短，先给结论。"),
@@ -78,11 +79,13 @@ LOCI: dict[str, list[Allele]] = {
         Allele("honest", "信息不足或超出能力范围时，直接说明无法完成，不编造。"),
         Allele("ask", "信息不足时先追问一个最关键的问题，再决定是否动手。"),
         Allele("hedge", "不确定的地方标注置信度，并说明依据来自工具还是推测。"),
+        Allele("probe", "指令有歧义或缺少关键信息时，先用一句话说明缺什么，再只追问一个最关键的问题，不猜测也不擅自执行。"),
     ],
     "brevity": [
         Allele("tight", "总长度控制在 150 字以内。"),
         Allele("normal", "回答控制在 300 字以内。"),
         Allele("free", "长度服从内容需要，不设硬上限。"),
+        Allele("ultra", "只给结论和关键数字，总长度控制在 80 字以内，不复述问题。"),
     ],
 }
 
@@ -398,7 +401,8 @@ class Evaluator:
         from tool_registry import tool_registry
 
         specs = tool_registry.get_openai_tool_specs(
-            ["calculator", "datetime", "unit_convert", "get_weather", "get_location"]
+            ["calculator", "datetime", "unit_convert", "get_weather", "get_location",
+             "web_search", "web_browse"]
         )
         async def run_case(case: dict[str, Any]) -> dict[str, Any]:
             if case.get("feedbackType"):
