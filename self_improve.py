@@ -76,8 +76,25 @@ def fingerprint_of(genome: dict[str, str]) -> str:
 # ─── 门禁：回归测试 ──────────────────────────────────────
 
 
+def pytest_available() -> bool:
+    """当前解释器能否 import pytest —— 回归测试依赖它，缺了要在开跑前就拦住。"""
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-c", "import pytest"],
+            cwd=str(ROOT), capture_output=True, text=True, timeout=30,
+        )
+        return proc.returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
 def run_regression_tests(timeout: int = 300) -> list[dict[str, Any]]:
     results: list[dict[str, Any]] = []
+    if not pytest_available():
+        return [{
+            "name": "pytest", "ok": False, "exitCode": None,
+            "tail": f"解释器 {sys.executable} 缺少 pytest，无法执行回归测试；请改用带 pytest 的解释器运行 self_improve.py",
+        }]
     env = os.environ.copy()
     env["PYTHONIOENCODING"] = "utf-8"
     for name, args in REGRESSION_TESTS:
@@ -335,6 +352,12 @@ async def run_loop(
     timeout: int = 300,
 ) -> dict[str, Any]:
     import ga_progress
+
+    if run_tests and not pytest_available():
+        raise ValueError(
+            f"当前解释器 {sys.executable} 缺少 pytest，回归测试门禁无法执行；"
+            "请改用带 pytest 的解释器（如 D:/Program/Python/python）运行 self_improve.py"
+        )
 
     cases = prompt_ga.load_cases()
     cfg = prompt_ga.GAConfig(population=pop, generations=gen, judge=judge, seed=seed)
