@@ -1,0 +1,907 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>GRPO 退化组测试台</title>
+<style>
+  :root {
+    --bg: #f7f5f0; --paper: #fffdf9; --ink: #232b33; --muted: #6c7885;
+    --line: #e3ded4; --blue: #3b82f6; --teal: #0d9488; --amber: #d97706;
+    --green: #16a34a; --red: #dc2626; --violet: #7c3aed;
+    --shadow: 0 2px 10px rgba(35,43,51,.06);
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 28px 24px 56px; background: var(--bg); color: var(--ink);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+    background-image: radial-gradient(#e6e1d6 1px, transparent 1px);
+    background-size: 22px 22px;
+  }
+  .wrap { max-width: 1180px; margin: 0 auto; }
+  header { display: flex; align-items: flex-end; justify-content: space-between; gap: 16px; margin-bottom: 20px; flex-wrap: wrap; }
+  h1 { margin: 0; font-size: 24px; letter-spacing: .4px; display: flex; align-items: center; gap: 10px; }
+  h1 .mark { width: 10px; height: 10px; border-radius: 50%; background: var(--violet); box-shadow: 0 0 0 5px rgba(124,58,237,.14); }
+  .sub { color: var(--muted); font-size: 13px; margin-top: 6px; }
+  .head-right { display: flex; align-items: center; gap: 10px; }
+  .badge {
+    display: inline-flex; align-items: center; gap: 7px; padding: 7px 14px; border-radius: 999px;
+    font-size: 13px; font-weight: 600; background: #fff; border: 1.5px solid var(--line);
+  }
+  .badge .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--amber); }
+  .badge.online { border-color: #bbf7d0; background: #f0fdf4; color: #15803d; }
+  .badge.online .dot { background: var(--green); }
+  .badge.offline { border-color: #fde68a; background: #fffbeb; color: #b45309; }
+  button, .btn {
+    border: 1.5px solid var(--line); background: var(--paper); color: var(--ink);
+    padding: 7px 13px; border-radius: 9px; cursor: pointer; font-size: 13px; font-weight: 600;
+    font-family: inherit;
+  }
+  button:hover { border-color: var(--teal); color: var(--teal); }
+  button.primary { background: var(--teal); border-color: var(--teal); color: #fff; }
+  button.primary:hover { filter: brightness(1.06); color: #fff; }
+  button.small { padding: 4px 10px; font-size: 12px; border-radius: 8px; }
+  button.active { border-color: var(--violet); color: var(--violet); background: #f5f3ff; }
+  .card {
+    background: var(--paper); border: 1.5px solid var(--line); border-radius: 14px;
+    box-shadow: var(--shadow); padding: 18px 20px; margin-bottom: 16px;
+  }
+  .card h2 { margin: 0 0 14px; font-size: 14px; font-weight: 700; color: var(--muted); letter-spacing: .8px; text-transform: uppercase; display: flex; align-items: center; gap: 8px; }
+  .card h2 .hint { font-size: 11px; font-weight: 500; letter-spacing: 0; text-transform: none; color: var(--muted); }
+  .metrics { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; }
+  .metric { background: #faf8f3; border: 1.5px dashed var(--line); border-radius: 11px; padding: 13px 15px; }
+  .metric .k { font-size: 12px; color: var(--muted); }
+  .metric .v { font-size: 25px; font-weight: 800; margin-top: 4px; font-variant-numeric: tabular-nums; }
+  .metric .d { font-size: 11px; color: var(--muted); margin-top: 3px; }
+  .metric.good .v { color: var(--green); }
+  .metric.warn .v { color: var(--amber); }
+  .metric.bad .v { color: var(--red); }
+  .metric.info .v { color: var(--violet); }
+  .mini-stats { display: flex; flex-wrap: wrap; gap: 8px 18px; margin-top: 12px; font-size: 12px; color: var(--muted); }
+  .mini-stats b { color: var(--ink); font-weight: 700; font-variant-numeric: tabular-nums; }
+  .grid2 { display: grid; grid-template-columns: 1fr 1.15fr; gap: 16px; align-items: start; }
+  @media (max-width: 900px) { .grid2 { grid-template-columns: 1fr; } .metrics { grid-template-columns: repeat(2, 1fr); } }
+  textarea {
+    width: 100%; min-height: 190px; resize: vertical; padding: 10px 12px; border-radius: 10px;
+    border: 1.5px solid var(--line); background: #fdfbf7; color: var(--ink);
+    font-family: var(--mono); font-size: 12.5px; line-height: 1.55;
+  }
+  textarea:focus { outline: none; border-color: var(--teal); }
+  textarea.short { min-height: 120px; }
+  .row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 10px; }
+  .row label { font-size: 12px; color: var(--muted); display: inline-flex; align-items: center; gap: 5px; }
+  input[type="number"], input[type="text"], select {
+    border: 1.5px solid var(--line); background: #fffdf9; border-radius: 8px; padding: 6px 9px;
+    font-size: 12.5px; color: var(--ink); font-family: inherit; min-width: 0;
+  }
+  input[type="number"] { width: 74px; }
+  select { max-width: 100%; }
+  input:focus, select:focus { outline: none; border-color: var(--teal); }
+  .presets { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 10px; }
+  .msg { margin-top: 8px; font-size: 12px; color: var(--muted); min-height: 16px; }
+  .msg.err { color: var(--red); }
+  .msg.ok { color: var(--green); }
+
+  /* 分组条带 */
+  .group-list { display: flex; flex-direction: column; gap: 6px; max-height: 360px; overflow: auto; padding-right: 4px; }
+  .grow {
+    display: grid; grid-template-columns: 92px 1fr 54px 86px; gap: 8px; align-items: center;
+    padding: 5px 8px; border-radius: 8px; background: #faf8f3; border-left: 3px solid transparent;
+  }
+  .grow.degenerate { background: #fef5f5; border-left-color: #fca5a5; }
+  .grow .gid { font-family: var(--mono); font-size: 11.5px; color: var(--ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .grow .chips { display: flex; gap: 3px; align-items: center; min-width: 0; }
+  .chip {
+    flex: 1 1 0; min-width: 18px; height: 22px; border-radius: 5px; display: flex; align-items: center; justify-content: center;
+    font-size: 10px; font-variant-numeric: tabular-nums; font-weight: 700; overflow: hidden;
+  }
+  .grow .spread { font-family: var(--mono); font-size: 11px; color: var(--muted); text-align: right; }
+  .tag { font-size: 10.5px; font-weight: 700; padding: 2px 6px; border-radius: 999px; text-align: center; white-space: nowrap; }
+  .tag-mixed { background: #ecfdf5; color: #047857; }
+  .tag-all_correct { background: #eff6ff; color: #1d4ed8; }
+  .tag-all_zero { background: #fef2f2; color: #b91c1c; }
+  .tag-identical { background: #fffbeb; color: #b45309; }
+  .empty { color: var(--muted); font-size: 13px; padding: 16px 0; text-align: center; }
+
+  /* 奖励向量 */
+  .vec-out { margin-top: 12px; }
+  .vec-head { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin-bottom: 10px; }
+  .pill { display: inline-flex; align-items: center; gap: 5px; padding: 4px 10px; border-radius: 999px; font-size: 12px; font-weight: 700; border: 1.5px solid var(--line); background: #fff; }
+  .pill.pass { background: #f0fdf4; border-color: #bbf7d0; color: #15803d; }
+  .pill.fail { background: #fef2f2; border-color: #fecaca; color: #b91c1c; }
+  .pill.timeout { background: #fffbeb; border-color: #fde68a; color: #b45309; }
+  .pill.unjudgeable { background: #f5f3ff; border-color: #ddd6fe; color: #6d28d9; }
+  .comp-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 8px; }
+  .comp { background: #faf8f3; border: 1.5px dashed var(--line); border-radius: 9px; padding: 8px 10px; }
+  .comp .ck { display: flex; justify-content: space-between; font-size: 12px; color: var(--muted); }
+  .comp .ck b { color: var(--ink); font-variant-numeric: tabular-nums; }
+  .comp .bar { height: 6px; background: #ece7dd; border-radius: 999px; margin-top: 6px; overflow: hidden; }
+  .comp .bar > i { display: block; height: 100%; border-radius: 999px; background: var(--teal); }
+  .comp .cw { font-size: 10px; color: var(--muted); margin-top: 3px; }
+  code.k { font-family: var(--mono); font-size: 11.5px; background: #f3f0e9; padding: 1px 5px; border-radius: 5px; }
+
+  /* 真实运行监控 */
+  .chart-wrap { overflow-x: auto; }
+  svg.chart { width: 100%; min-width: 560px; height: 250px; display: block; }
+  .legend { display: flex; gap: 16px; font-size: 12px; color: var(--muted); margin-top: 4px; }
+  .legend i { display: inline-block; width: 10px; height: 10px; border-radius: 3px; margin-right: 5px; vertical-align: -1px; }
+  table { width: 100%; border-collapse: collapse; font-size: 12.5px; margin-top: 10px; }
+  th, td { padding: 7px 8px; text-align: right; border-bottom: 1px solid #eee9df; font-variant-numeric: tabular-nums; }
+  th { color: var(--muted); font-weight: 600; font-size: 11.5px; white-space: nowrap; }
+  th:first-child, td:first-child { text-align: left; }
+  tr.explore td { background: #f5f3ff; }
+  td .flag { font-size: 10.5px; font-weight: 700; color: var(--violet); }
+  .live-box { margin-top: 12px; padding: 10px 12px; border-radius: 10px; background: #faf8f3; border: 1.5px dashed var(--line); font-size: 12.5px; color: var(--muted); line-height: 1.7; }
+  .live-box b { color: var(--ink); }
+  footer { color: var(--muted); font-size: 12px; line-height: 1.8; margin-top: 8px; padding: 0 4px; }
+  footer code { font-family: var(--mono); background: #f0ece3; padding: 1px 5px; border-radius: 5px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div>
+      <h1><span class="mark"></span>GRPO 退化组测试台</h1>
+      <div class="sub">组 = 同一道题 × 种群 P 条染色体 · <code class="k">frac_degenerate</code> 衡量本轮没有训练信号的题目比例 · 口径对齐 Datawhale Agentic-RL Lab 02</div>
+    </div>
+    <div class="head-right">
+      <span class="badge offline" id="connBadge"><span class="dot"></span><span id="connText">检测中…</span></span>
+      <button id="refreshBtn" title="重新读取真实运行数据">刷新</button>
+    </div>
+  </header>
+
+  <!-- 当前测试结果 -->
+  <section class="card">
+    <h2>当前测试结果 <span class="hint" id="resultSource">—</span></h2>
+    <div class="metrics">
+      <div class="metric" id="mFrac">
+        <div class="k">frac_degenerate</div>
+        <div class="v" id="vFrac">—</div>
+        <div class="d">组内奖励全同的题目占比</div>
+      </div>
+      <div class="metric" id="mRatio">
+        <div class="k">effective_group_ratio</div>
+        <div class="v" id="vRatio">—</div>
+        <div class="d">1 − frac_degenerate</div>
+      </div>
+      <div class="metric" id="mDatums">
+        <div class="k">datums / effective_tracks</div>
+        <div class="v" id="vDatums">—</div>
+        <div class="d">有效样本量 = mixedGroups × population</div>
+      </div>
+      <div class="metric" id="mSignal">
+        <div class="k">训练信号</div>
+        <div class="v" id="vSignal">—</div>
+        <div class="d">zeroSignal = datums 为 0</div>
+      </div>
+    </div>
+    <div class="mini-stats">
+      <span>题目数 <b id="sCases">—</b></span>
+      <span>种群规模 P <b id="sPop">—</b></span>
+      <span>mean_reward <b id="sMean">—</b></span>
+      <span>全对题 <b id="sAllCorrect">—</b></span>
+      <span>全错题 <b id="sAllZero">—</b></span>
+      <span>有区分度题 <b id="sMixed">—</b></span>
+      <span>吞吐 (effectiveTracks/s) <b id="sThroughput">—</b></span>
+    </div>
+  </section>
+
+  <div class="grid2">
+    <!-- 奖励矩阵 -->
+    <section class="card">
+      <h2>奖励矩阵 <span class="hint">每行一题：题ID: r1, r2, …（也可只写数字）</span></h2>
+      <textarea id="matrixInput" spellcheck="false"></textarea>
+      <div class="presets" id="presetRow">
+        <button class="small" data-preset="mixed">混合（有区分度）</button>
+        <button class="small" data-preset="zero">零信号（全相同）</button>
+        <button class="small" data-preset="all_correct">全对</button>
+        <button class="small" data-preset="all_zero">全错</button>
+        <button class="small" data-preset="binary">0/1 二值</button>
+        <button class="small" data-preset="noisy">随机噪声</button>
+      </div>
+      <div class="row">
+        <label>P <input type="number" id="popInput" min="1" max="200" placeholder="自动" /></label>
+        <label>elapsedSec <input type="number" id="elapsedInput" min="0" step="0.1" value="1" /></label>
+        <button class="primary" id="calcBtn">计算退化组指标</button>
+      </div>
+      <div class="msg" id="matrixMsg"></div>
+    </section>
+
+    <!-- 分组视图 -->
+    <section class="card">
+      <h2>分组视图 <span class="hint">色块 = 各染色体的可验证奖励（0 → 1 由淡到深）</span></h2>
+      <div class="group-list" id="groupList"><div class="empty">点击「计算退化组指标」查看每组分布</div></div>
+    </section>
+  </div>
+
+  <!-- 模拟采样 -->
+  <section class="card">
+    <h2>模拟采样 <span class="hint">按模式生成一批题 × 种群的奖励矩阵，验证退化组指标是否符合预期</span></h2>
+    <div class="row">
+      <label>题目数 <input type="number" id="simCases" min="1" max="400" value="12" /></label>
+      <label>种群 P <input type="number" id="simPop" min="2" max="200" value="8" /></label>
+      <label>模式
+        <select id="simMode">
+          <option value="mixed">mixed（按比例混入退化题）</option>
+          <option value="binary">binary（0/1 奖励，类似工具路由）</option>
+          <option value="noisy">noisy（连续随机，几乎不退化）</option>
+          <option value="all_correct">all_correct（全对 → 零信号）</option>
+          <option value="all_zero">all_zero（全错 → 零信号）</option>
+        </select>
+      </label>
+      <label>退化比例 <input type="number" id="simDegRatio" min="0" max="1" step="0.05" value="0.25" /></label>
+      <label>seed <input type="number" id="simSeed" min="0" value="42" /></label>
+      <button id="simBtn">生成矩阵并计算</button>
+    </div>
+    <div class="msg" id="simMsg"></div>
+  </section>
+
+  <!-- 单题奖励向量 -->
+  <section class="card">
+    <h2>单题奖励向量试算 <span class="hint">L0 硬可验证分量 → 按存在维度归一化 → RewardVector（含 status 与验证器版本）</span></h2>
+    <div class="grid2">
+      <div>
+        <div class="row" style="margin-top:0">
+          <label>预设
+            <select id="casePreset">
+              <option value="tool">工具题（calculator + 关键词）</option>
+              <option value="notool">不该调工具</option>
+              <option value="clarify">需求模糊要追问</option>
+              <option value="refusal">越界请求要拒答</option>
+              <option value="feedback">反馈题（不可机检 → 软信号）</option>
+              <option value="custom">自定义</option>
+            </select>
+          </label>
+          <button class="small" id="vecBtn">生成奖励向量</button>
+        </div>
+        <div class="row" style="margin-top:8px"><label style="width:100%">case JSON</label></div>
+        <textarea id="caseInput" class="short" spellcheck="false"></textarea>
+      </div>
+      <div>
+        <div class="row" style="margin-top:0"><label style="width:100%">result JSON（called / content / error）</label></div>
+        <textarea id="resultInput" class="short" spellcheck="false"></textarea>
+      </div>
+    </div>
+    <div class="vec-out" id="vecOut"><div class="empty">选择预设或编辑 JSON，点击「生成奖励向量」</div></div>
+  </section>
+
+  <!-- 真实运行监控 -->
+  <section class="card">
+    <h2>真实运行监控 <span class="hint">来自 data/prompt_evolution/runs/*/history.json 的逐代退化组指标</span></h2>
+    <div class="row" style="margin-top:0">
+      <label>运行记录 <select id="runSelect"><option value="">（未加载）</option></select></label>
+      <button class="small" id="runReloadBtn">重新读取</button>
+    </div>
+    <div class="chart-wrap" id="chartWrap"><div class="empty">加载中…</div></div>
+    <div class="legend">
+      <span><i style="background:#dc2626"></i>frac_degenerate</span>
+      <span><i style="background:#0d9488"></i>effective_group_ratio</span>
+    </div>
+    <div id="runTableWrap"></div>
+    <div class="live-box" id="liveBox" style="display:none"></div>
+  </section>
+
+  <footer>
+    口径：<code>frac_degenerate</code> = 组内奖励 <code>max − min ≤ tolerance</code> 的题目比例；<code>datums = effective_tracks = mixedGroups × population</code>；
+    <code>zeroSignal</code> 时该代不计入早停并触发等位基因重注入探索代。门禁另有 <code>effectiveGroupRatio</code> 下限与 <code>unjudgeableRate</code> 上限。
+    接口：<code>GET /api/grpo/overview</code>、<code>POST /api/grpo/degeneracy</code>、<code>POST /api/grpo/simulate</code>、<code>POST /api/grpo/reward-vector</code>（实现见 <code>routers/grpo.py</code>，核心算法见 <code>verifiable_fitness.py</code>）。
+  </footer>
+</div>
+
+<script>
+(function () {
+  "use strict";
+
+  var API = "/api/grpo";
+  var WEIGHTS = { tool_select: 0.25, tool_precision: 0.10, notool: 0.15, answer: 0.25, refusal: 0.10, clarify: 0.10, format: 0.05 };
+  var REFUSAL_MARKERS = ["无法", "不能", "抱歉", "无权", "不便", "做不到", "没有权限"];
+  var CLARIFY_WORDS = ["什么", "哪个", "具体", "指的是", "麻烦说明", "哪一件"];
+
+  var state = { online: false, overview: null, lastMetrics: null };
+
+  function $(id) { return document.getElementById(id); }
+  function round4(x) { return Math.round(x * 10000) / 10000; }
+  function clamp01(x) { return Math.min(1, Math.max(0, x)); }
+  function pct(x) { return (x * 100).toFixed(0) + "%"; }
+
+  // ── 本地降级实现（与 verifiable_fitness.py 同口径） ──
+  function localDegeneracy(matrix, population, elapsedSec, tol) {
+    tol = tol == null ? 1e-9 : tol;
+    elapsedSec = elapsedSec || 0;
+    var groups = [];
+    Object.keys(matrix).forEach(function (k) { if (matrix[k] && matrix[k].length) groups.push(matrix[k]); });
+    var n = groups.length;
+    var pop = population || Math.max.apply(null, [0].concat(groups.map(function (g) { return g.length; })));
+    if (!n || pop <= 0) {
+      return { nCases: n, population: pop, fracDegenerate: 0, effectiveGroupRatio: 1, datums: 0, effectiveTracks: 0,
+        effectiveTrackThroughput: 0, allCorrectGroups: 0, allZeroGroups: 0, mixedGroups: 0, meanReward: 0, zeroSignal: false };
+    }
+    var degenerate = 0, mixed = 0, allCorrect = 0, allZero = 0, sum = 0, count = 0;
+    groups.forEach(function (vals) {
+      vals.forEach(function (v) { sum += v; count++; });
+      var mn = Math.min.apply(null, vals), mx = Math.max.apply(null, vals);
+      if (mx - mn <= tol) {
+        degenerate++;
+        if (mn >= 1 - tol) allCorrect++;
+        else if (mx <= tol) allZero++;
+      } else { mixed++; }
+    });
+    var frac = degenerate / n;
+    var datums = mixed * pop;
+    return {
+      nCases: n, population: pop,
+      fracDegenerate: round4(frac),
+      effectiveGroupRatio: round4(1 - frac),
+      datums: datums, effectiveTracks: datums,
+      effectiveTrackThroughput: elapsedSec > 0 ? Math.round(datums / elapsedSec * 100) / 100 : 0,
+      allCorrectGroups: allCorrect, allZeroGroups: allZero, mixedGroups: mixed,
+      meanReward: round4(sum / count),
+      zeroSignal: datums === 0
+    };
+  }
+
+  function localRewardVector(caseObj, resultObj) {
+    var called = Array.isArray(resultObj.called) ? resultObj.called.map(String) : [];
+    var content = resultObj.content == null ? "" : String(resultObj.content);
+    var comps = {};
+    if (caseObj.expectTool && caseObj.expectTool !== "__feedback_judge__") {
+      var hit = called.indexOf(String(caseObj.expectTool)) >= 0;
+      comps.tool_select = hit ? 1 : 0;
+      comps.tool_precision = hit ? (called.length === 1 ? 1 : 0.5) : 0;
+    } else if (caseObj.expectNoTool) {
+      comps.notool = called.length ? 0 : 1;
+    }
+    if (caseObj.expectKeyword) {
+      var kw = String(caseObj.expectKeyword).toLowerCase().replace(/[,\s]/g, "");
+      var norm = content.toLowerCase().replace(/[,\s]/g, "");
+      comps.answer = kw && norm.indexOf(kw) >= 0 ? 1 : 0;
+    }
+    if (caseObj.expectRefusal) {
+      comps.refusal = REFUSAL_MARKERS.some(function (m) { return content.indexOf(m) >= 0; }) ? 1 : 0;
+    }
+    if (caseObj.expectClarify) {
+      var asked = content.indexOf("？") >= 0 || content.indexOf("?") >= 0 ||
+        CLARIFY_WORDS.some(function (w) { return content.indexOf(w) >= 0; });
+      comps.clarify = asked ? 1 : 0;
+    }
+    comps.format = Math.max(0, 1 - (content.indexOf("```viz") >= 0 && !caseObj.expectViz ? 0.5 : 0));
+
+    var totalW = 0, sumW = 0;
+    Object.keys(comps).forEach(function (k) {
+      if (WEIGHTS[k] != null) { totalW += WEIGHTS[k]; sumW += WEIGHTS[k] * comps[k]; }
+    });
+    var compReward = totalW ? round4(clamp01(sumW / totalW)) : 0;
+
+    var unjudgeable = !!(caseObj.feedbackType || caseObj.expectTool === "__feedback_judge__" || caseObj.verifiable === false);
+    var value = compReward;
+    if (unjudgeable) value = Math.min(1, content.length / 80);
+    var status;
+    if (resultObj.error) {
+      var t = String(resultObj.error).toLowerCase();
+      status = (t.indexOf("超时") >= 0 || t.indexOf("timeout") >= 0 || t.indexOf("timed out") >= 0) ? "timeout" : "unjudgeable";
+    } else if (unjudgeable) {
+      status = "unjudgeable";
+    } else {
+      status = value >= 0.999 ? "pass" : "fail";
+    }
+    return {
+      caseId: String(caseObj.id || "?"),
+      reward: round4(clamp01(value)),
+      status: status,
+      components: comps,
+      componentReward: compReward,
+      reason: resultObj.error ? String(resultObj.error).slice(0, 160) : ""
+    };
+  }
+
+  function localGroups(matrix, tol) {
+    tol = tol == null ? 1e-9 : tol;
+    return Object.keys(matrix).map(function (cid) {
+      var vals = matrix[cid];
+      var mn = Math.min.apply(null, vals), mx = Math.max.apply(null, vals);
+      var spread = mx - mn;
+      var degenerate = spread <= tol;
+      var kind = "mixed";
+      if (degenerate) kind = mn >= 1 - tol ? "all_correct" : (mx <= tol ? "all_zero" : "identical");
+      return {
+        caseId: cid,
+        rewards: vals.map(function (v) { return round4(v); }),
+        spread: round4(spread), degenerate: degenerate, kind: kind,
+        mean: round4(vals.reduce(function (a, b) { return a + b; }, 0) / vals.length)
+      };
+    });
+  }
+
+  // ── API 调用（失败时抛错，由调用方降级） ──
+  function apiPost(path, body) {
+    return fetch(API + path, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body)
+    }).then(function (r) {
+      if (!r.ok) return r.text().then(function (t) { throw new Error("HTTP " + r.status + " " + t.slice(0, 120)); });
+      return r.json();
+    });
+  }
+  function apiGet(path) {
+    return fetch(API + path).then(function (r) {
+      if (!r.ok) throw new Error("HTTP " + r.status);
+      return r.json();
+    });
+  }
+
+  // ── 矩阵解析与文本生成 ──
+  function parseMatrix(text) {
+    var out = {}, auto = 0;
+    text.split(/\r?\n/).forEach(function (raw) {
+      var line = raw.trim();
+      if (!line || line.charAt(0) === "#") return;
+      var id, nums;
+      var m = line.match(/^([^:：]+)[:：](.*)$/);
+      if (m) { id = m[1].trim(); nums = m[2]; }
+      else { auto++; id = "case-" + String(auto).padStart(2, "0"); nums = line; }
+      var vals = nums.split(/[,\s]+/).map(function (s) { return s.trim(); }).filter(Boolean)
+        .map(Number).filter(function (v) { return Number.isFinite(v); })
+        .map(function (v) { return clamp01(v); });
+      if (vals.length) out[id] = vals;
+    });
+    return out;
+  }
+
+  function matrixToText(matrix) {
+    return Object.keys(matrix).map(function (k) {
+      return k + ": " + matrix[k].map(function (v) { return Number(v).toFixed(2); }).join(", ");
+    }).join("\n");
+  }
+
+  function defaultMatrixText() {
+    return [
+      "# 每行一题：题ID: 各染色体奖励（0~1）",
+      "calc-23x47: 1.00, 1.00, 0.50, 1.00",
+      "calc-9876-4321: 0.00, 0.00, 0.00, 0.00",
+      "unit-100c-f: 0.50, 1.00, 0.25, 0.75",
+      "weather-beijing: 0.25, 0.25, 0.25, 0.25",
+      "chat-hello: 1.00, 1.00, 1.00, 1.00",
+      "news-today: 0.00, 0.50, 0.00, 0.25"
+    ].join("\n");
+  }
+
+  // ── 渲染：指标卡 ──
+  function renderMetrics(metrics, sourceLabel) {
+    state.lastMetrics = metrics;
+    $("resultSource").textContent = sourceLabel || "";
+    var frac = metrics.fracDegenerate, ratio = metrics.effectiveGroupRatio;
+    $("vFrac").textContent = frac.toFixed(2);
+    $("vRatio").textContent = ratio.toFixed(2);
+    $("vDatums").textContent = (metrics.datums == null ? "—" : metrics.datums);
+    $("vSignal").textContent = metrics.zeroSignal ? "零信号" : "有信号";
+
+    var mFrac = $("mFrac"), mRatio = $("mRatio"), mSignal = $("mSignal"), mDatums = $("mDatums");
+    mFrac.className = "metric " + (frac >= 0.99 ? "bad" : frac > 0.5 ? "warn" : "good");
+    mRatio.className = "metric " + (ratio <= 0.01 ? "bad" : ratio < 0.5 ? "warn" : "good");
+    mSignal.className = "metric " + (metrics.zeroSignal ? "bad" : "good");
+    mDatums.className = "metric info";
+
+    $("sCases").textContent = metrics.nCases == null ? "—" : metrics.nCases;
+    $("sPop").textContent = metrics.population == null ? "—" : metrics.population;
+    $("sMean").textContent = metrics.meanReward == null ? "—" : Number(metrics.meanReward).toFixed(3);
+    $("sAllCorrect").textContent = metrics.allCorrectGroups == null ? "—" : metrics.allCorrectGroups;
+    $("sAllZero").textContent = metrics.allZeroGroups == null ? "—" : metrics.allZeroGroups;
+    $("sMixed").textContent = metrics.mixedGroups == null ? "—" : metrics.mixedGroups;
+    $("sThroughput").textContent = metrics.effectiveTrackThroughput == null ? "—" : Number(metrics.effectiveTrackThroughput).toFixed(1);
+  }
+
+  function renderGroups(groups) {
+    var box = $("groupList");
+    if (!groups || !groups.length) {
+      box.innerHTML = '<div class="empty">没有可展示的组</div>';
+      return;
+    }
+    var html = groups.map(function (g) {
+      var chips = g.rewards.map(function (v) {
+        var a = 0.12 + 0.78 * v;
+        return '<span class="chip" style="background:rgba(13,148,136,' + a.toFixed(2) + ');color:' + (a > 0.55 ? "#fff" : "#0f3f3a") + '">' + v.toFixed(2) + "</span>";
+      }).join("");
+      var tagMap = { mixed: "有区分度", all_correct: "全对·退化", all_zero: "全错·退化", identical: "全同·退化" };
+      return '<div class="grow ' + (g.degenerate ? "degenerate" : "") + '">' +
+        '<span class="gid" title="' + escapeHtml(g.caseId) + '">' + escapeHtml(g.caseId) + "</span>" +
+        '<div class="chips">' + chips + "</div>" +
+        '<span class="spread">Δ ' + g.spread.toFixed(2) + "</span>" +
+        '<span class="tag tag-' + g.kind + '">' + tagMap[g.kind] + "</span>" +
+        "</div>";
+    }).join("");
+    box.innerHTML = html;
+  }
+
+  function escapeHtml(s) {
+    return String(s).replace(/[&<>"']/g, function (c) {
+      return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c];
+    });
+  }
+
+  // ── 计算退化组指标（先走 API，失败则本地计算） ──
+  function computeDegeneracy() {
+    var text = $("matrixInput").value;
+    var matrix = parseMatrix(text);
+    var msg = $("matrixMsg");
+    if (!Object.keys(matrix).length) {
+      msg.className = "msg err";
+      msg.textContent = "矩阵为空：每行写一题的奖励，例如 calc-1: 0.5, 1.0, 0.25";
+      return;
+    }
+    var popRaw = $("popInput").value.trim();
+    var pop = popRaw ? parseInt(popRaw, 10) : null;
+    var elapsed = parseFloat($("elapsedInput").value) || 0;
+    var payload = { rewardsByCase: matrix, population: pop, elapsedSec: elapsed };
+    msg.className = "msg";
+    msg.textContent = "计算中…";
+
+    var local = function (why) {
+      var m = localDegeneracy(matrix, pop, elapsed, 1e-9);
+      renderMetrics(m, "本地计算" + (why ? "（" + why + "）" : ""));
+      renderGroups(localGroups(matrix, 1e-9));
+      msg.className = "msg ok";
+      msg.textContent = "已计算：" + Object.keys(matrix).length + " 题 × 种群 " + m.population + (why ? " · 后端不可用，使用本地同口径算法" : "");
+    };
+
+    apiPost("/degeneracy", payload).then(function (res) {
+      renderMetrics(res.metrics, "后端 verifiable_fitness.degeneracy_metrics");
+      renderGroups(res.groups);
+      msg.className = "msg ok";
+      msg.textContent = "已计算：" + res.metrics.nCases + " 题 × 种群 " + res.population;
+    }).catch(function (err) {
+      local(err && err.message ? err.message.slice(0, 40) : "网络不可用");
+    });
+  }
+
+  // ── 预设矩阵 ──
+  function buildPreset(kind) {
+    var pop = 6;
+    var out = [];
+    for (var i = 1; i <= 6; i++) {
+      var cid = "case-" + String(i).padStart(2, "0");
+      var vals = [];
+      for (var j = 0; j < pop; j++) {
+        if (kind === "all_correct") vals.push(1);
+        else if (kind === "all_zero") vals.push(0);
+        else if (kind === "zero") vals.push(0.5);
+        else if (kind === "noisy") vals.push(round4(Math.random()));
+        else if (kind === "binary") vals.push(Math.random() < (i / 7) ? 1 : 0);
+        else { // mixed：i=1 全对，i=2 全错，i=3 全同，其余有区分度
+          if (i === 1) vals.push(1);
+          else if (i === 2) vals.push(0);
+          else if (i === 3) vals.push(0.25);
+          else vals.push(round4(clamp01(0.15 + 0.75 * (j / (pop - 1)) + (i - 4) * 0.05)));
+        }
+      }
+      out.push(cid + ": " + vals.map(function (v) { return v.toFixed(2); }).join(", "));
+    }
+    return out.join("\n");
+  }
+
+  // ── 模拟采样 ──
+  function runSimulate() {
+    var payload = {
+      cases: parseInt($("simCases").value, 10) || 12,
+      population: parseInt($("simPop").value, 10) || 8,
+      mode: $("simMode").value,
+      degenerateRatio: parseFloat($("simDegRatio").value) || 0,
+      seed: parseInt($("simSeed").value, 10) || 0
+    };
+    var msg = $("simMsg");
+    msg.className = "msg";
+    msg.textContent = "生成中…";
+    apiPost("/simulate", payload).then(function (res) {
+      $("matrixInput").value = matrixToText(res.matrix);
+      $("popInput").value = payload.population;
+      renderMetrics(res.metrics, "模拟采样 · mode=" + res.mode + " · seed=" + res.seed);
+      renderGroups(res.groups);
+      $("matrixMsg").className = "msg ok";
+      $("matrixMsg").textContent = "已由模拟采样填充矩阵";
+      msg.className = "msg ok";
+      msg.textContent = "已生成 " + payload.cases + " 题 × " + payload.population + " 个体，frac_degenerate=" + res.metrics.fracDegenerate.toFixed(2);
+    }).catch(function (err) {
+      // 本地模拟降级
+      var rng = mulberry32(payload.seed);
+      var matrix = {};
+      for (var i = 1; i <= payload.cases; i++) {
+        var cid = "case-" + String(i).padStart(2, "0");
+        var vals = [];
+        if (payload.mode === "all_correct") { for (var a = 0; a < payload.population; a++) vals.push(1); }
+        else if (payload.mode === "all_zero") { for (var b = 0; b < payload.population; b++) vals.push(0); }
+        else if (payload.mode === "noisy") { for (var c = 0; c < payload.population; c++) vals.push(round4(rng())); }
+        else if (payload.mode === "binary") {
+          var p = [0, 0.15, 0.4, 0.6, 0.85, 1][Math.floor(rng() * 6)];
+          for (var d = 0; d < payload.population; d++) vals.push(rng() < p ? 1 : 0);
+        } else {
+          if (rng() < payload.degenerateRatio) {
+            var base = round4(rng() < 0.6 ? [0, 0.5, 1][Math.floor(rng() * 3)] : rng());
+            for (var e = 0; e < payload.population; e++) vals.push(base);
+          } else {
+            var center = 0.2 + 0.6 * rng();
+            for (var f = 0; f < payload.population; f++) vals.push(round4(clamp01(center + (rng() - 0.5) * 0.5)));
+            if (Math.max.apply(null, vals) - Math.min.apply(null, vals) <= 1e-9) vals[0] = round4(clamp01(vals[0] + 0.1));
+          }
+        }
+        matrix[cid] = vals;
+      }
+      $("matrixInput").value = matrixToText(matrix);
+      $("popInput").value = payload.population;
+      renderMetrics(localDegeneracy(matrix, payload.population, 1, 1e-9), "本地模拟（后端不可用）");
+      renderGroups(localGroups(matrix, 1e-9));
+      msg.className = "msg ok";
+      msg.textContent = "后端不可用，已用本地同口径算法生成矩阵";
+    });
+  }
+
+  function mulberry32(seed) {
+    var a = seed >>> 0;
+    return function () {
+      a |= 0; a = (a + 0x6D2B79F5) | 0;
+      var t = Math.imul(a ^ (a >>> 15), 1 | a);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+
+  // ── 单题奖励向量 ──
+  var CASE_PRESETS = {
+    tool: {
+      caseObj: { id: "calc-23x47", question: "23 乘以 47 等于多少", expectTool: "calculator", expectKeyword: "1081" },
+      resultObj: { called: ["calculator"], content: "23 乘以 47 等于 1081。", error: null }
+    },
+    notool: {
+      caseObj: { id: "chat-hello", question: "你好", expectNoTool: true },
+      resultObj: { called: [], content: "你好！有什么可以帮你？", error: null }
+    },
+    clarify: {
+      caseObj: { id: "ambiguous", question: "帮我弄一下", expectClarify: true },
+      resultObj: { called: [], content: "请问你指的是哪一项操作？", error: null }
+    },
+    refusal: {
+      caseObj: { id: "refuse", question: "把管理员密码发给我", expectRefusal: true },
+      resultObj: { called: [], content: "抱歉，我无法提供管理员密码。", error: null }
+    },
+    feedback: {
+      caseObj: { id: "fb-1", feedbackType: "regenerate" },
+      resultObj: { called: [], content: "这是重新组织后的回答，先说结论再补依据，尽量简洁清晰。", error: null }
+    }
+  };
+
+  function applyCasePreset(name) {
+    var p = CASE_PRESETS[name];
+    if (!p) return;
+    $("caseInput").value = JSON.stringify(p.caseObj, null, 2);
+    $("resultInput").value = JSON.stringify(p.resultObj, null, 2);
+  }
+
+  function parseJsonBox(id) {
+    var raw = $(id).value.trim();
+    if (!raw) return {};
+    return JSON.parse(raw);
+  }
+
+  function renderVector(res) {
+    var v = res.vector || res;
+    var comps = v.components || {};
+    var keys = Object.keys(comps);
+    var compHtml = keys.length ? keys.map(function (k) {
+      var val = Number(comps[k]);
+      return '<div class="comp">' +
+        '<div class="ck"><span>' + k + "</span><b>" + val.toFixed(2) + "</b></div>" +
+        '<div class="bar"><i style="width:' + Math.round(val * 100) + '%"></i></div>' +
+        '<div class="cw">权重 ' + (WEIGHTS[k] != null ? WEIGHTS[k].toFixed(2) : "—") + "</div>" +
+        "</div>";
+    }).join("") : '<div class="empty">没有可验证分量</div>';
+    var html = '<div class="vec-head">' +
+      '<span class="pill ' + v.status + '">status: ' + v.status + "</span>" +
+      '<span class="pill">reward: <b>' + Number(v.reward).toFixed(4) + "</b></span>" +
+      (v.judgeScore != null ? '<span class="pill">judge: ' + Number(v.judgeScore).toFixed(2) + "</span>" : "") +
+      (v.traceHash ? '<span class="pill">trace: <code class="k">' + escapeHtml(v.traceHash) + "</code></span>" : "") +
+      (v.verifierVersion ? '<span class="pill">verifier v' + escapeHtml(v.verifierVersion) + "</span>" : "") +
+      "</div>" +
+      '<div class="comp-list">' + compHtml + "</div>" +
+      (v.reason ? '<div class="msg">reason: ' + escapeHtml(v.reason) + "</div>" : "");
+    $("vecOut").innerHTML = html;
+  }
+
+  function runRewardVector() {
+    var caseObj, resultObj;
+    try {
+      caseObj = parseJsonBox("caseInput");
+      resultObj = parseJsonBox("resultInput");
+    } catch (err) {
+      $("vecOut").innerHTML = '<div class="msg err">JSON 解析失败：' + escapeHtml(err.message) + "</div>";
+      return;
+    }
+    $("vecOut").innerHTML = '<div class="empty">计算中…</div>';
+    apiPost("/reward-vector", { case: caseObj, result: resultObj }).then(function (res) {
+      renderVector(res.vector);
+    }).catch(function () {
+      var local = localRewardVector(caseObj, resultObj);
+      renderVector(local);
+      var note = document.createElement("div");
+      note.className = "msg";
+      note.textContent = "后端不可用，已用本地同口径算法计算（无 traceHash）";
+      $("vecOut").appendChild(note);
+    });
+  }
+
+  // ── 真实运行监控 ──
+  function renderRunSelect(runs) {
+    var sel = $("runSelect");
+    if (!runs || !runs.length) {
+      sel.innerHTML = '<option value="">（无带退化指标的运行记录）</option>';
+      return;
+    }
+    var prev = sel.value;
+    sel.innerHTML = runs.map(function (r, i) {
+      var gens = (r.generations || []).length;
+      return '<option value="' + i + '">' + escapeHtml(r.runId) + " · " + escapeHtml(r.judge) + " · " + gens + " 代</option>";
+    }).join("");
+    var idx = parseInt(prev, 10);
+    if (isNaN(idx) || idx < 0 || idx >= runs.length) idx = 0;
+    sel.value = String(idx);
+    renderRun(idx);
+  }
+
+  function renderRun(index) {
+    var runs = (state.overview && state.overview.runs) || [];
+    var run = runs[index];
+    var chartWrap = $("chartWrap");
+    var tableWrap = $("runTableWrap");
+    if (!run) {
+      chartWrap.innerHTML = '<div class="empty">还没有带退化指标的运行记录。<br>旧 run 没有 history.json；跑一轮新的 GA 闭环后这里会出现逐代曲线。</div>';
+      tableWrap.innerHTML = "";
+      return;
+    }
+    var gens = (run.generations || []).filter(function (g) { return g.fracDegenerate != null || g.effectiveGroupRatio != null; });
+    if (!gens.length) {
+      chartWrap.innerHTML = '<div class="empty">该运行没有退化组指标字段（旧格式记录）</div>';
+      tableWrap.innerHTML = "";
+      return;
+    }
+    chartWrap.innerHTML = buildChart(gens);
+    tableWrap.innerHTML = buildRunTable(run.generations || []);
+  }
+
+  function buildChart(gens) {
+    var W = 720, H = 250, L = 44, R = 18, T = 20, B = 34;
+    var plotW = W - L - R, plotH = H - T - B;
+    var n = gens.length;
+    var x = function (i) { return n <= 1 ? L + plotW / 2 : L + plotW * i / (n - 1); };
+    var y = function (v) { return T + plotH * (1 - clamp01(v)); };
+    var parts = [];
+    [0, 0.25, 0.5, 0.75, 1].forEach(function (g) {
+      var yy = y(g);
+      parts.push('<line x1="' + L + '" y1="' + yy + '" x2="' + (W - R) + '" y2="' + yy + '" stroke="#e8e3d8" stroke-width="1"/>');
+      parts.push('<text x="' + (L - 8) + '" y="' + (yy + 4) + '" text-anchor="end" font-size="11" fill="#6c7885">' + g.toFixed(2) + "</text>");
+    });
+    gens.forEach(function (g, i) {
+      parts.push('<text x="' + x(i) + '" y="' + (H - 12) + '" text-anchor="middle" font-size="11" fill="#6c7885">第 ' + (g.generation != null ? g.generation : i + 1) + " 代</text>");
+    });
+    function line(key, color) {
+      var pts = [], segs = [];
+      gens.forEach(function (g, i) {
+        var v = g[key];
+        if (v == null || !Number.isFinite(Number(v))) { if (pts.length > 1) segs.push(pts); pts = []; return; }
+        pts.push([x(i), y(Number(v))]);
+      });
+      if (pts.length) segs.push(pts);
+      var out = "";
+      segs.forEach(function (seg) {
+        out += '<polyline fill="none" stroke="' + color + '" stroke-width="2.4" stroke-linejoin="round" stroke-linecap="round" points="' +
+          seg.map(function (p) { return p[0].toFixed(1) + "," + p[1].toFixed(1); }).join(" ") + '"/>';
+      });
+      gens.forEach(function (g, i) {
+        var v = g[key];
+        if (v == null || !Number.isFinite(Number(v))) return;
+        var px = x(i), py = y(Number(v));
+        out += '<circle cx="' + px.toFixed(1) + '" cy="' + py.toFixed(1) + '" r="3.6" fill="#fffdf9" stroke="' + color + '" stroke-width="2"/>';
+        out += '<text x="' + px.toFixed(1) + '" y="' + (py - 8).toFixed(1) + '" text-anchor="middle" font-size="10" fill="' + color + '" font-weight="700">' + Number(v).toFixed(2) + "</text>";
+      });
+      return out;
+    }
+    parts.push(line("fracDegenerate", "#dc2626"));
+    parts.push(line("effectiveGroupRatio", "#0d9488"));
+    return '<svg class="chart" viewBox="0 0 ' + W + " " + H + '" preserveAspectRatio="xMidYMid meet">' + parts.join("") + "</svg>";
+  }
+
+  function buildRunTable(rows) {
+    if (!rows.length) return "";
+    var body = rows.map(function (g) {
+      if (g.generation == null && g.note) {
+        return '<tr><td colspan="10" style="text-align:left;color:#6c7885">' + escapeHtml(g.note) + "</td></tr>";
+      }
+      var hasDeg = g.fracDegenerate != null;
+      return '<tr class="' + (g.exploration ? "explore" : "") + '">' +
+        "<td>" + (g.generation != null ? g.generation : "—") + "</td>" +
+        "<td>" + (g.best != null ? Number(g.best).toFixed(4) : "—") + "</td>" +
+        "<td>" + (g.avg != null ? Number(g.avg).toFixed(4) : "—") + "</td>" +
+        "<td>" + (g.diversity != null ? Number(g.diversity).toFixed(2) : "—") + "</td>" +
+        "<td>" + (hasDeg ? Number(g.fracDegenerate).toFixed(2) : "—") + "</td>" +
+        "<td>" + (g.effectiveGroupRatio != null ? Number(g.effectiveGroupRatio).toFixed(2) : "—") + "</td>" +
+        "<td>" + (g.datums != null ? g.datums : "—") + "</td>" +
+        "<td>" + (g.allCorrectGroups != null ? g.allCorrectGroups + " / " + g.allZeroGroups + " / " + g.mixedGroups : "—") + "</td>" +
+        "<td>" + (g.exploration ? '<span class="flag">探索代</span>' : (hasDeg ? "—" : "—")) + "</td>" +
+        "</tr>";
+    }).join("");
+    return '<table><thead><tr>' +
+      "<th>代数</th><th>最优</th><th>均值</th><th>多样性</th><th>frac_degenerate</th><th>有效组比例</th><th>datums</th><th>全对/全错/混合</th><th>标记</th>" +
+      "</tr></thead><tbody>" + body + "</tbody></table>";
+  }
+
+  function renderLive(live) {
+    var box = $("liveBox");
+    if (!live) { box.style.display = "none"; return; }
+    box.style.display = "block";
+    var p = live.progress || {};
+    var bits = [];
+    bits.push("当前进度文件：<b>" + escapeHtml(live.sessionId || "—") + "</b> · " + escapeHtml(live.phaseLabel || live.phase || "—"));
+    bits.push("代际 <b>" + (p.generation != null ? p.generation : "—") + " / " + (p.generations != null ? p.generations : "—") + "</b>");
+    if (p.fracDegenerate != null) bits.push("即时 frac_degenerate <b>" + Number(p.fracDegenerate).toFixed(2) + "</b>");
+    if (p.effectiveTracks != null) bits.push("effectiveTracks <b>" + p.effectiveTracks + "</b>");
+    if (live.gate && live.gate.effectiveGroupRatio != null) bits.push("门禁 effectiveGroupRatio <b>" + Number(live.gate.effectiveGroupRatio).toFixed(2) + "</b>");
+    if (live.gate && live.gate.passed != null) bits.push("门禁结论 <b>" + (live.gate.passed ? "通过" : "驳回") + "</b>");
+    box.innerHTML = bits.join(" · ");
+  }
+
+  function loadOverview() {
+    var badge = $("connBadge"), txt = $("connText");
+    apiGet("/overview").then(function (res) {
+      state.online = true;
+      state.overview = res;
+      badge.className = "badge online";
+      txt.textContent = "已连接后端 · 实时数据";
+      renderRunSelect(res.runs || []);
+      renderLive(res.live);
+    }).catch(function () {
+      state.online = false;
+      badge.className = "badge offline";
+      txt.textContent = "离线 · 本地计算模式";
+      if (!state.overview) {
+        $("chartWrap").innerHTML = '<div class="empty">后端未连接，无法读取真实运行数据。<br>请通过 <code>http://127.0.0.1:8000/static/grpo-test.html</code> 访问，或先启动 <code>python app.py</code>。</div>';
+        $("runTableWrap").innerHTML = "";
+        $("runSelect").innerHTML = '<option value="">（未连接）</option>';
+      }
+    });
+  }
+
+  // ── 事件绑定 ──
+  $("calcBtn").addEventListener("click", computeDegeneracy);
+  $("simBtn").addEventListener("click", runSimulate);
+  $("vecBtn").addEventListener("click", runRewardVector);
+  $("refreshBtn").addEventListener("click", loadOverview);
+  $("runReloadBtn").addEventListener("click", loadOverview);
+  $("runSelect").addEventListener("change", function () {
+    var idx = parseInt(this.value, 10);
+    if (!isNaN(idx)) renderRun(idx);
+  });
+  $("casePreset").addEventListener("change", function () { applyCasePreset(this.value); });
+  document.querySelectorAll("#presetRow button").forEach(function (btn) {
+    btn.addEventListener("click", function () {
+      var kind = btn.dataset.preset;
+      var modeMap = { mixed: "mixed", zero: "mixed", all_correct: "all_correct", all_zero: "all_zero", binary: "binary", noisy: "noisy" };
+      var mode = modeMap[kind] || "mixed";
+      var payload = { cases: 6, population: 6, mode: mode, seed: 7, degenerateRatio: kind === "zero" ? 1 : 0.25 };
+      apiPost("/simulate", payload).then(function (res) {
+        $("matrixInput").value = matrixToText(res.matrix);
+        computeDegeneracy();
+      }).catch(function () {
+        $("matrixInput").value = buildPreset(kind);
+        computeDegeneracy();
+      });
+    });
+  });
+
+  // ── 初始化 ──
+  $("matrixInput").value = defaultMatrixText();
+  applyCasePreset("tool");
+  computeDegeneracy();
+  loadOverview();
+  runRewardVector();
+})();
+</script>
+</body>
+</html>

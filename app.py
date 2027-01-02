@@ -26,11 +26,13 @@ from routers import kb as kb_router
 from routers import tts as tts_router
 from routers import harness as harness_router
 from routers import ga_feedback as ga_feedback_router
+from routers import grpo as grpo_router
 from routers import tasks as tasks_router
 from routers import approvals as approvals_router
 from routers import rdm_feedback as rdm_feedback_router
 from harness import start_worker, stop_worker
 from routers import events as events_router
+from routers import feishu as feishu_router
 from rpc_channel import router as rpc_router
 from contextlib import aclosing, asynccontextmanager
 
@@ -87,10 +89,12 @@ app.include_router(kb_router.router)
 app.include_router(tts_router.router)
 app.include_router(harness_router.router)
 app.include_router(ga_feedback_router.router)
+app.include_router(grpo_router.router)
 app.include_router(tasks_router.router)
 app.include_router(approvals_router.router)
 app.include_router(rdm_feedback_router.router)
 app.include_router(events_router.router)
+app.include_router(feishu_router.router)
 app.include_router(rpc_router)
 
 

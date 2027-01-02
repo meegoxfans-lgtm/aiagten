@@ -120,7 +120,7 @@ npm run build   # 产物输出到 ../static/dist
 # 真实评估：调模型跑评估集 + 本地规则判分（默认）
 python prompt_ga.py --judge rule --pop 8 --gen 5 --seed 42
 
-# 让模型当评审，对软质量打分（更准，调用量翻倍）
+# 可验证奖励 + 按需裁判：只有 L0/L1 判不了的题才调用 LLM-as-judge
 python prompt_ga.py --judge llm --pop 6 --gen 4
 
 # 不调模型，验证遗传算法引擎本身
@@ -133,7 +133,21 @@ python prompt_ga.py --judge mock --quick
 |---|---|---|---|
 | `mock` | 无 | 带交互项的确定性模拟函数 | 只验证 GA 引擎，分数不代表质量 |
 | `rule` | 有 | 工具命中 / 误调 / 拒答 / 追问 / 格式 | 默认，便宜且可复现 |
-| `llm` | 有 | 规则分 50% + 模型评审 50% | 最贴近主观质量，最贵 |
+| `llm` | 有 | 可验证规则分 + 按需模型评审（仅不可判定题） | 软质量与成本平衡 |
+
+### 分层可验证奖励（RLVR）与退化组监控（frac_degenerate）
+
+借鉴 Datawhale Agentic-RL Lab LAB 02 的 `frac_degenerate` 与 hugging-infra 18/85 的 RLVR：
+RLVR 管「奖励从哪来」，GRPO 管「策略怎么更新」；GA 没有可反向的优势 `A_i`，
+因此只借「分层可验证奖励」和「按题分组的退化监控」，不搬策略梯度公式。
+实现集中在 `verifiable_fitness.py`，组 = **同一道题 × 当前种群 P 条染色体**。
+
+- **L0 硬可验证**：`expectTool` / `expectNoTool` / `expectKeyword` / `expectRefusal` / `expectClarify` / 格式，逐题产出 `RewardVector`（保留分量、验证器版本、`pass/fail/timeout/unjudgeable` 状态）。
+- **L1 轨迹可验证**：从 `DomainEventStore` 时间轴与工具执行结果确定性推断 `failed_stage`，不调模型。
+- **L2 按需裁判**：仅 `unjudgeable` / `feedbackType` / `__feedback_judge__` 题送 LLM，按 `(judge_prompt_version, case_id, trace_hash)` 缓存并受 `PROMPT_GA_JUDGE_BUDGET` 限制；`PROMPT_GA_JUDGE_ALL=1` 恢复旧的全题评审。
+- **退化组指标**：每代记录 `frac_degenerate`（组内奖励全同的题目比例）、`effectiveGroupRatio`、`datums` / `effectiveTracks`、全对/全错/有区分度题数。`frac_degenerate=1` 且 `datums=0` 判为零信号代：不计入早停，降精英、提变异并强制重注入未出现的等位基因；种群多样性 ≤ 0.25 且停滞时同样触发探索代。
+- **门禁联动**：`self_improve.gate_candidate()` 增加 `effectiveGroupRatio` 下限、`unjudgeableRate` 上限与 train/holdout 验证器版本一致性检查；`coach_agent.py` 出题带 `verifiable_checks`，先机检再降级 LLM 裁判。
+- **测试页面**：启动服务后访问 `/static/grpo-test.html`（后端 `routers/grpo.py` 提供 `GET /api/grpo/overview`、`POST /api/grpo/degeneracy`、`POST /api/grpo/simulate`、`POST /api/grpo/reward-vector`）：可输入奖励矩阵实时看 `frac_degenerate` / `effectiveTracks` 与每组条带、按模式模拟采样、单题奖励向量试算，并展示最近运行（`history.json`）的逐代退化曲线与表格；后端未连接时页面自动降级为本地同口径计算。
 
 评估集在 `data/prompt_evolution/eval_cases.json`，不存在时用内置的 8 道题
 （含"简单题不该调工具""需求模糊要追问"等边界题）。可以自己加题来改变优化方向——
@@ -167,7 +181,9 @@ python prompt_ga.py --judge mock --quick
 训练集上算，门禁只在留出集上算**，避免"在评估集上拟合后再用同一批题给自己判卷"。
 
 常用环境变量：`PROMPT_GA_TOOL_HOPS`（工具最多执行几轮，默认 2）、`PROMPT_GA_TOOL_TIMEOUT`
-（单工具超时秒数，默认 12）、`PROMPT_GA_GATE_REPEAT`（门禁重复评估取均值的次数，默认 2）。
+（单工具超时秒数，默认 12）、`PROMPT_GA_GATE_REPEAT`（门禁重复评估取均值的次数，默认 2）、
+`PROMPT_GA_JUDGE_ALL`（=1 恢复全题裁判）、`PROMPT_GA_JUDGE_BUDGET`（每次评估新增裁判上限）、
+`EVO_EFFECTIVE_GROUP_RATIO_MIN`（门禁有效组比例下限，默认 0.2）、`EVO_UNJUDGEABLE_RATE_MAX`（门禁不可判定率上限，默认 0.3）。
 
 产物写到 `data/prompt_evolution/runs/<时间戳>-<模式>/`，含 `config.json`、
 `history.json`、`best.json` 和可读的 `report.md`。`prompt_ga.py` 只负责产出候选，
