@@ -32,7 +32,7 @@ from task_queue import _write_tx, _connect, event_bus
 
 # 只读工具：直接放行（本地内置 + 常见只读 MCP 工具名）
 READONLY_TOOLS = {
-    "local_text_read", "list_files", "web_search", "web_browse",
+    "local_text_read", "local-text-read", "list_files", "web_search", "web_browse",
     "calculator", "datetime_tool", "get_weather", "get_location",
     "unit_convert", "text_transform", "file_read", "grep", "glob",
     "read_file", "ls", "cat", "search",

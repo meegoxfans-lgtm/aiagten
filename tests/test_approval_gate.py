@@ -21,6 +21,7 @@ import approval_gate  # noqa: E402
 
 def test_classify() -> None:
     assert approval_gate.classify_tool_risk("local_text_read", {"path": "a.py"})[0] == "read"
+    assert approval_gate.classify_tool_risk("local-text-read", {"filename": "README.md"})[0] == "read"
     assert approval_gate.classify_tool_risk("web_search", {"q": "x"})[0] == "read"
     assert approval_gate.classify_tool_risk("write_file", {"path": "app.py"})[0] == "write"
     assert approval_gate.classify_tool_risk("file_edit", {"path": "rpi_worker_task.py"})[0] == "write"

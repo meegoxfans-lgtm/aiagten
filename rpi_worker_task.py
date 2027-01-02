@@ -10,6 +10,8 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import random
+from pathlib import Path
 from typing import Any, Dict, List
 
 import httpx
@@ -19,50 +21,126 @@ from task_queue import event_bus
 API_BASE = os.getenv("DEEPSEEK_API_BASE", "https://deepseek.com").rstrip("/")
 API_KEY = os.getenv("DEEPSEEK_API_KEY", "")
 MODEL_NAME = os.getenv("DEEPSEEK_MODEL", "deepseek-chat")
+_ACTIVE_MODEL_PATH = Path(__file__).resolve().parent / "data" / "active_model.json"
+MOCK_PREFIX = "[Mock 产物]"
+_READONLY_TOOLS = [
+    "local-text-read", "list_files",
+    "feishu_list_files", "feishu_read_file", "feishu_search_files",
+    "web_search",
+]
+
+
+def _model_config() -> Dict[str, Any]:
+    """跟随运行时模型切换（data/active_model.json），避免 worker 停留在 .env 的 sk-local 占位 key。"""
+    try:
+        import deepseek
+
+        provider = json.loads(_ACTIVE_MODEL_PATH.read_text(encoding="utf-8")).get("provider", "")
+        if provider in deepseek._MODEL_PRESETS:
+            return dict(deepseek._MODEL_PRESETS[provider])
+    except Exception:
+        pass
+    return {"api_base": API_BASE, "api_key": API_KEY, "model": MODEL_NAME,
+            "disable_thinking": False}
+
+
+def _ensure_not_mock(doc: str, stage: str) -> str:
+    """Mock/空产物绝不标记为 COMPLETED；仅显式设置 RPI_ALLOW_MOCK=1 时允许空跑测试流程。"""
+    invalid = (not (doc or "").strip()) or doc.startswith(MOCK_PREFIX)
+    if invalid and os.getenv("RPI_ALLOW_MOCK") != "1":
+        from worker import PermanentTaskError
+
+        raise PermanentTaskError(
+            f"RPI {stage} 阶段未真正执行：模型不可用或产物为空（Mock 降级）。"
+            "请切换到可用的云端模型后重试；如需仅测试流程，可设 RPI_ALLOW_MOCK=1。"
+        )
+    return doc
+
+
+async def _post_with_retry(
+    client: Any,
+    url: str,
+    headers: Dict[str, str],
+    payload: Dict[str, Any],
+    *,
+    retries: int | None = None,
+    backoff: float | None = None,
+) -> Any:
+    """429 / 5xx 指数退避重试。
+
+    RPI 和 GA 进化共用同一份云端 RPM 配额，撞 429 是常态而不是故障，
+    不能因为一次限流就把整个阶段判成"模型不可用"。
+    """
+    if retries is None:
+        retries = max(0, int(os.getenv("RPI_RATE_RETRIES", "4")))
+    if backoff is None:
+        backoff = max(0.0, float(os.getenv("RPI_RATE_BACKOFF", "2.0")))
+    delay = backoff
+    for attempt in range(retries + 1):
+        resp = await client.post(url, headers=headers, json=payload)
+        status = getattr(resp, "status_code", 200)
+        if (status == 429 or status >= 500) and attempt < retries:
+            await asyncio.sleep(min(30.0, delay) * (0.8 + 0.4 * random.random()))
+            delay *= 2
+            continue
+        resp.raise_for_status()
+        return resp
+    raise RuntimeError("unreachable")
 
 
 async def _call_llm_step(
     system_prompt: str,
     user_prompt: str,
     allowed_tools: List[str],
+    *,
+    task_id: str = "",
 ) -> str:
     """执行单阶段干净上下文推理（支持工具闭环，跑完即销毁冗长中间历史，只留浓缩产物）。
 
-    若未配置 API Key 或连接失败，自动退回本地模拟输出以便测试全流程。
+    未配置有效 API Key 或连接失败时返回 [Mock 产物]，由 _ensure_not_mock 拦截，
+    不会把任务伪装成 COMPLETED。
     """
-    if not API_KEY or API_KEY.startswith("sk-local"):
+    cfg = _model_config()
+    api_base = str(cfg.get("api_base", API_BASE)).rstrip("/")
+    api_key = str(cfg.get("api_key", ""))
+    model_name = str(cfg.get("model", MODEL_NAME))
+    if not api_key or api_key.startswith("sk-local"):
         await asyncio.sleep(0.3)
-        return f"[Mock 产物] 已针对目标生成结构化文档（允许工具: {allowed_tools or '无'}）"
+        return f"{MOCK_PREFIX} 未配置可用模型（允许工具: {allowed_tools or '无'}）"
 
-    headers = {"Authorization": f"Bearer {API_KEY}", "Content-Type": "application/json"}
+    headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
     messages: List[Dict[str, Any]] = [
         {"role": "system", "content": system_prompt},
         {"role": "user", "content": user_prompt},
     ]
 
-    # 按需挂载工具定义（复用现有 tool_registry）
+    # 按需挂载工具定义（导入 tools 触发 register_all_tools，否则 worker 进程注册表为空）
     tools_schema: List[Dict[str, Any]] = []
     if allowed_tools:
         try:
+            import tools  # noqa: F401
             from tool_registry import tool_registry
 
             tools_schema = tool_registry.get_openai_tool_specs(allowed_tools)
         except Exception:
             tools_schema = []
+        if not tools_schema:
+            return f"{MOCK_PREFIX} 所需工具未注册（{allowed_tools}），未执行任何修改"
 
     try:
-        async with httpx.AsyncClient(timeout=10.0) as client:
+        async with httpx.AsyncClient(timeout=60.0) as client:
             for _ in range(8):
                 payload: Dict[str, Any] = {
-                    "model": MODEL_NAME,
+                    "model": model_name,
                     "messages": messages,
                     "temperature": 0.2,
                 }
+                if cfg.get("disable_thinking"):
+                    payload["extra_body"] = {"chat_template_kwargs": {"enable_thinking": False}}
                 if tools_schema:
                     payload["tools"] = tools_schema
 
-                resp = await client.post(f"{API_BASE}/chat/completions", headers=headers, json=payload)
-                resp.raise_for_status()
+                resp = await _post_with_retry(client, f"{api_base}/chat/completions", headers, payload)
                 msg = resp.json()["choices"][0]["message"]
                 messages.append(msg)
 
@@ -84,7 +162,7 @@ async def _call_llm_step(
 
                             if approval_gate.is_gated(fn_name, fn_args):
                                 rec = approval_gate.request_approval(
-                                    task_id, fn_name, fn_args, task_id=task_id)
+                                    task_id or "rpi", fn_name, fn_args, task_id=task_id)
                                 if rec is not None:
                                     decision = await approval_gate.await_decision(
                                         rec["approval_id"])
@@ -99,12 +177,14 @@ async def _call_llm_step(
                             pass  # 门禁故障不阻断，退回直接执行（fail-open 记审计）
                         out = await tool_registry.execute(fn_name, fn_args, {})
                     messages.append({"role": "tool", "tool_call_id": tc["id"], "content": str(out)})
-    except Exception:
-        # API 连接失败时降级为 Mock，保证流程可跑通
+    except Exception as exc:
+        # 连接失败不降级为成功产物，交给 _ensure_not_mock 让任务失败
+        status = getattr(getattr(exc, "response", None), "status_code", None)
+        detail = f"HTTP {status}" if status else type(exc).__name__
         await asyncio.sleep(0.3)
-        return f"[Mock 产物] API 不可用，已生成模拟文档（允许工具: {allowed_tools or '无'}）"
+        return f"{MOCK_PREFIX} API 不可用（{detail}），未执行任何修改"
 
-    return "已达到单阶段最大推理步数上限。"
+    return f"{MOCK_PREFIX} 已达到单阶段最大推理步数上限（8 步），未产出有效产物"
 
 
 async def execute_rpi_background_task(ctx: Any) -> Dict[str, Any]:
@@ -130,14 +210,18 @@ async def execute_rpi_background_task(ctx: Any) -> Dict[str, Any]:
 
         sys_p1 = (
             "你处于 RPI 工程工作流的【1. Research 研究阶段】。\n"
-            "严格限制：只能使用只读工具定位相关文件、函数与行号，禁止修改任何文件。\n"
-            "最后请输出不超过 500 字的客观《研究简报》，列出涉及的文件路径与关键逻辑。"
+            "严格限制：只能调用已提供的只读工具（feishu_list_files / feishu_read_file / "
+            "feishu_search_files / local-text-read / list_files / web_search）实际查看项目内容，"
+            "禁止输出 <bash> 之类的伪命令，禁止修改任何文件。\n"
+            "最后请输出不超过 500 字的客观《研究简报》，列出真实涉及的文件路径与关键逻辑。"
         )
         research_doc = await _call_llm_step(
             sys_p1,
             f"目标任务：{goal}",
-            allowed_tools=["local_text_read", "list_files", "web_search"],
+            allowed_tools=list(_READONLY_TOOLS),
+            task_id=task_id,
         )
+        _ensure_not_mock(research_doc, "Research")
         checkpoint = ctx.checkpoint({"research_doc": research_doc}, "[1/3 Research] 研究简报已生成")
 
     # ==================== 阶段 2: Plan（制定方案与人工审批） ====================
@@ -155,7 +239,9 @@ async def execute_rpi_background_task(ctx: Any) -> Dict[str, Any]:
             sys_p2,
             f"【用户目标】\n{goal}\n\n【研究简报】\n{research_doc}",
             allowed_tools=[],
+            task_id=task_id,
         )
+        _ensure_not_mock(plan_doc, "Plan")
         checkpoint = ctx.checkpoint({"plan_doc": plan_doc}, "[2/3 Plan] 实施计划已就绪")
 
     # 检查审批门禁（支持跨进程挂起，释放 Worker 资源）
@@ -189,17 +275,19 @@ async def execute_rpi_background_task(ctx: Any) -> Dict[str, Any]:
 
     sys_p3 = (
         "你处于 RPI 工程工作流的【3. Implement 实施阶段】。\n"
-        "请严格按照已批准的实施计划修改代码（优先使用局部替换），"
-        "修改后运行测试命令验证全量通过。"
+        "请严格按照已批准的实施计划，使用 write_file / file_edit 真正修改代码（优先局部替换）；"
+        "每次写操作会先经人工审批门禁，被拒绝时不得声称已修改。\n"
+        "本阶段没有终端命令工具：只能列出建议的验证命令与预期结果，不得声称已运行测试。"
     )
     impl_report = await _call_llm_step(
         sys_p3,
         f"【用户目标】\n{goal}\n\n【已批准实施计划】\n{plan_doc}",
         # 写文件类工具开放，但执行前确认门禁（approval_gate）会拦截
         # 高危操作：自动快照 + SSE 审批卡 + 等待允许/拒绝
-        allowed_tools=["local_text_read", "list_files", "web_search",
-                       "file_edit", "write_file", "edit_file", "apply_patch"],
+        allowed_tools=_READONLY_TOOLS + ["write_file", "file_edit"],
+        task_id=task_id,
     )
+    _ensure_not_mock(impl_report, "Implement")
 
     ctx.progress(100, "[3/3 Implement] 实施与验证全部完成")
     return {
