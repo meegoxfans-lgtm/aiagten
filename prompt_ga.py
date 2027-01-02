@@ -47,6 +47,9 @@ if str(ROOT) not in sys.path:
 OUT_DIR = ROOT / "data" / "prompt_evolution"
 RUNS_DIR = OUT_DIR / "runs"
 
+# 评估时单个工具的执行超时（秒）；工具慢不拖垮整轮进化
+TOOL_TIMEOUT = max(1.0, float(os.getenv("PROMPT_GA_TOOL_TIMEOUT", "12")))
+
 # ─── 位点与等位基因 ───────────────────────────────────────
 
 
@@ -286,6 +289,22 @@ def load_cases() -> list[dict[str, Any]]:
     return DEFAULT_CASES
 
 
+def split_cases(cases: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """按题目上的 holdout 标记拆成 (训练集, 留出集)。
+
+    训练集用于 GA 适应度，留出集只在门禁阶段算分——避免在评估集上拟合后再用同一批题
+    给自己判卷。没打标记时按 id 哈希稳定取 1/4 做留出。
+    """
+    holdout = [c for c in cases if c.get("holdout")]
+    train = [c for c in cases if not c.get("holdout")]
+    if not holdout or not train:
+        train, holdout = [], []
+        for c in cases:
+            digest = hashlib.md5(str(c.get("id", "")).encode("utf-8")).hexdigest()
+            (holdout if int(digest, 16) % 4 == 0 else train).append(c)
+    return train, holdout
+
+
 # ─── 适应度评估器 ────────────────────────────────────────
 
 
@@ -299,6 +318,8 @@ class Evaluator:
         self.concurrency = concurrency
         self._cache: dict[str, tuple[float, dict[str, Any]]] = {}
         self._inflight: dict[str, asyncio.Task[tuple[float, dict[str, Any]]]] = {}
+        # 工具执行结果缓存：key = 工具名 + 规范化参数，跨染色体复用，避免重复打网络
+        self._tool_cache: dict[str, str] = {}
         self._api_semaphore = asyncio.Semaphore(max(1, concurrency))
         self._evaluation_semaphore = asyncio.Semaphore(max(1, concurrency))
         self.calls = 0
@@ -410,6 +431,24 @@ class Evaluator:
             ["calculator", "datetime", "unit_convert", "get_weather", "get_location",
              "web_search", "web_browse"]
         )
+        max_hops = max(0, int(os.getenv("PROMPT_GA_TOOL_HOPS", "2")))
+
+        async def _execute_tool(name: str, args: dict[str, Any]) -> str:
+            """真执行工具，结果按 (工具名, 参数) 缓存，避免同一道题在多个染色体上重复打网络。"""
+            key = name + "|" + json.dumps(args, ensure_ascii=False, sort_keys=True, default=str)
+            cached = self._tool_cache.get(key)
+            if cached is not None:
+                return cached
+            try:
+                out = await asyncio.wait_for(tool_registry.execute(name, args, {}), timeout=TOOL_TIMEOUT)
+            except asyncio.TimeoutError:
+                out = json.dumps({"error": "工具执行超时"}, ensure_ascii=False)
+            except Exception as err:  # 工具报错也回填给模型，让它在下一跳自己兜底
+                out = json.dumps({"error": str(err)[:160]}, ensure_ascii=False)
+            out = str(out or "")[:1500]
+            self._tool_cache[key] = out
+            return out
+
         async def run_case(case: dict[str, Any]) -> dict[str, Any]:
             if case.get("feedbackType"):
                 question = case["question"]
@@ -418,30 +457,60 @@ class Evaluator:
                 user_content = f"用户问题：{question}\n\n用户反馈上下文：{feedback_note}\n上一版回答：{previous[:1200]}\n请给出经过改进的回答。"
             else:
                 user_content = case["question"]
+            messages: list[dict[str, Any]] = [
+                {"role": "system", "content": prompt},
+                {"role": "user", "content": user_content},
+            ]
+            called: list[str] = []
+            content = ""
+            hops = 0
             async with self._evaluation_semaphore:
-                self.calls += 1
                 try:
-                    resp = await self._chat_with_retry(chat_completion, {
-                        "messages": [
-                            {"role": "system", "content": prompt},
-                            {"role": "user", "content": user_content},
-                        ],
-                        "tools": specs or None,
-                        "temperature": 0.0,
-                        "max_tokens": 400,
-                    })
-                    msg = resp.choices[0].message
-                    called = [
-                        tc.function.name
-                        for tc in (getattr(msg, "tool_calls", None) or [])
-                    ]
-                    content = (msg.content or "").strip()
-                    if self.on_case:
-                        self.on_case(self.calls, False)
+                    # 端到端两跳：模型出 tool_call → 真执行 → 回填 tool 消息 → 再取最终回答。
+                    # 这样 answerAcc / formatAcc 才测得到"最后一公里"，而不是只测要不要调工具。
+                    for _ in range(max_hops + 1):
+                        self.calls += 1
+                        resp = await self._chat_with_retry(chat_completion, {
+                            "messages": messages,
+                            "tools": specs or None,
+                            "temperature": 0.0,
+                            "max_tokens": 400,
+                        })
+                        msg = resp.choices[0].message
+                        tcs = list(getattr(msg, "tool_calls", None) or [])
+                        if self.on_case:
+                            self.on_case(self.calls, False)
+                        if not tcs:
+                            content = (msg.content or "").strip()
+                            break
+                        called.extend(tc.function.name for tc in tcs)
+                        messages.append({
+                            "role": "assistant",
+                            "content": msg.content or "",
+                            "tool_calls": [
+                                {"id": tc.id, "type": "function",
+                                 "function": {"name": tc.function.name, "arguments": tc.function.arguments}}
+                                for tc in tcs
+                            ],
+                        })
+                        for tc in tcs:
+                            try:
+                                args = json.loads(tc.function.arguments or "{}")
+                                if not isinstance(args, dict):
+                                    args = {}
+                            except Exception:
+                                args = {}
+                            result = await _execute_tool(tc.function.name, args)
+                            hops += 1
+                            messages.append({"role": "tool", "tool_call_id": tc.id, "content": result})
+                    else:
+                        # 轮次用尽仍在调工具：保留最后一条正文
+                        content = (getattr(msg, "content", None) or "").strip()
                     return {
                         "id": case.get("id", "?"),
                         "called": called,
-                        "content": content[:200],
+                        "content": content[:600],
+                        "hops": hops,
                         "error": None,
                     }
                 except Exception as err:  # 单题失败不该拖垮整轮进化
@@ -449,8 +518,9 @@ class Evaluator:
                         self.on_case(self.calls, True)
                     return {
                         "id": case.get("id", "?"),
-                        "called": [],
-                        "content": "",
+                        "called": called,
+                        "content": content[:600],
+                        "hops": hops,
                         "error": str(err)[:160],
                     }
 
@@ -577,25 +647,33 @@ class Evaluator:
         clarify_acc = ratio(clarify_ok, clarify_total)
         format_acc = max(0.0, 1.0 - viz_leak * 0.5)
 
-        # 权重：工具决策（该调就调 0.30 + 不滥调 0.15 + 不该调不调 0.20）为主，
-        # 正确性 0.10、拒答 0.10、追问 0.10、格式 0.05（format 几乎恒满分，权重压低）
-        score = (
-            0.30 * tool_acc
-            + 0.15 * tool_precision
-            + 0.20 * notool_acc
-            + 0.10 * answer_acc
-            + 0.10 * refusal_acc
-            + 0.10 * clarify_acc
-            + 0.05 * format_acc
-        )
+        # 权重：工具决策（该调就调 0.25 + 不多调 0.10 + 不该调不调 0.15）占一半，
+        # 答案正确性 0.25（两跳评估后 answerAcc 才是活的）、拒答 0.10、追问 0.10、格式 0.05。
+        # 只在"本题集真有这类题"时计入并重新归一化，避免缺某类题时白送满分。
+        dims: list[tuple[float, float]] = []
+        if tool_total:
+            dims.append((0.25, tool_acc))
+            dims.append((0.10, tool_precision))
+        if no_tool_total:
+            dims.append((0.15, notool_acc))
+        if answer_total:
+            dims.append((0.25, answer_acc))
+        if refusal_total:
+            dims.append((0.10, refusal_acc))
+        if clarify_total:
+            dims.append((0.10, clarify_acc))
+        dims.append((0.05, format_acc))
+        weight_sum = sum(w for w, _ in dims) or 1.0
+        score = sum(w * v for w, v in dims) / weight_sum
         feedback_cases = [case for case in self.cases if case.get("feedbackType")]
         if feedback_cases:
+            # 反馈题只有个位数条，单个 0/1 会变成 0.2 的悬崖；改成按长度连续计分、权重压到 0.05
             by_result = {item["id"]: item for item in results}
             signal_score = sum(
-                1.0 if len(by_result.get(case.get("id"), {}).get("content", "")) >= 80 else 0.0
+                min(1.0, len(by_result.get(case.get("id"), {}).get("content", "")) / 80.0)
                 for case in feedback_cases
             ) / len(feedback_cases)
-            score = 0.8 * score + 0.2 * signal_score
+            score = 0.95 * score + 0.05 * signal_score
         score = round(min(1.0, max(0.0, score)), 4)
 
         errors = [r for r in results if r["error"]]
@@ -611,7 +689,8 @@ class Evaluator:
             "vizLeak": viz_leak,
             "errors": len(errors),
             "perCase": [
-                {"id": r["id"], "called": r["called"], "content": r["content"][:80], "error": r["error"]}
+                {"id": r["id"], "called": r["called"], "content": r["content"][:80],
+                 "hops": r.get("hops", 0), "error": r["error"]}
                 for r in results
             ],
         }
@@ -629,7 +708,7 @@ class GAConfig:
     tournament: int = 3
     crossover_rate: float = 0.8
     mutation_rate: float = 0.25
-    patience: int = 3
+    patience: int = 2
     seed: int = 42
     judge: str = "mock"
 
@@ -884,7 +963,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--elite", type=int, default=2, help="精英保留数")
     p.add_argument("--mutation", type=float, default=0.25, help="变异率")
     p.add_argument("--crossover", type=float, default=0.8, help="交叉率")
-    p.add_argument("--patience", type=int, default=3, help="连续多少代无提升就早停")
+    p.add_argument("--patience", type=int, default=2, help="连续多少代无提升就早停")
     p.add_argument("--seed", type=int, default=42, help="随机种子")
     p.add_argument("--quick", action="store_true", help="小规模冒烟测试（4 个体 2 代）")
     return p.parse_args(argv)
@@ -895,7 +974,8 @@ async def _main(argv: list[str] | None = None) -> int:
     if args.quick:
         args.pop, args.gen, args.patience = 4, 2, 2
 
-    cases = load_cases()
+    train_cases, holdout_cases = split_cases(load_cases())
+    cases = train_cases
     cfg = GAConfig(
         population=args.pop,
         generations=args.gen,
@@ -911,7 +991,7 @@ async def _main(argv: list[str] | None = None) -> int:
     print("提示词进化 · 遗传算法")
     print(f"  适应度模式 : {cfg.judge}")
     print(f"  种群/代数  : {cfg.population} x {cfg.generations}")
-    print(f"  评估题数   : {len(cases)}")
+    print(f"  评估题数   : {len(cases)} 训练 + {len(holdout_cases)} 留出（留出题只用于门禁）")
     print(f"  随机种子   : {cfg.seed}")
     if cfg.judge == "mock":
         print("  提示       : mock 分数为模拟值，仅验证引擎，不代表提示词质量")

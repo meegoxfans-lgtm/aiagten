@@ -119,16 +119,26 @@ def run_regression_tests(timeout: int = 300) -> list[dict[str, Any]]:
 # ─── 门禁：评估集分数 ────────────────────────────────────
 
 
-async def evaluate_prompt(genome: dict[str, str], judge: str, cases: list[dict[str, Any]]) -> tuple[float, dict[str, Any]]:
+async def evaluate_prompt(genome: dict[str, str], judge: str, cases: list[dict[str, Any]],
+                          repeat: int = 1) -> tuple[float, dict[str, Any]]:
+    """在给定题目集上评估基因组；repeat>1 时多次取均值，压掉单次调用抖动。"""
     chrom = prompt_ga.Chromosome(genome=dict(genome))
     concurrency = max(1, int(os.getenv("PROMPT_GA_CONCURRENCY", "2")))
-    evaluator = prompt_ga.Evaluator(judge, cases, concurrency=concurrency)
-    return await evaluator.evaluate(chrom)
+    repeat = max(1, int(repeat))
+    scores: list[float] = []
+    detail: dict[str, Any] = {}
+    for _ in range(repeat):
+        evaluator = prompt_ga.Evaluator(judge, cases, concurrency=concurrency)
+        score, detail = await evaluator.evaluate(chrom)
+        scores.append(score)
+    detail = dict(detail)
+    detail["repeats"] = scores
+    return round(sum(scores) / len(scores), 4), detail
 
 
 def _compact_detail(detail: dict[str, Any]) -> dict[str, Any]:
     keys = ("mode", "toolAcc", "toolPrecision", "answerAcc", "notoolAcc", "refusalAcc",
-            "clarifyAcc", "formatAcc", "errors", "promptChars", "cached", "retries",
+            "clarifyAcc", "formatAcc", "errors", "promptChars", "cached", "retries", "repeats",
             "rateLimitHits", "minInterval")
     return {k: detail[k] for k in keys if k in detail}
 
@@ -146,7 +156,7 @@ async def gate_candidate(
     genome: dict[str, str],
     *,
     judge: str = "rule",
-    min_delta: float = 0.01,
+    min_delta: float = 0.02,
     allow_mock: bool = False,
     cases: list[dict[str, Any]] | None = None,
     run_tests: bool = True,
@@ -167,6 +177,9 @@ async def gate_candidate(
         return result
 
     cases = cases if cases is not None else prompt_ga.load_cases()
+    repeat = max(1, int(os.getenv("PROMPT_GA_GATE_REPEAT", "2"))) if judge != "mock" else 1
+    result["checks"]["caseCount"] = len(cases)
+    result["checks"]["repeat"] = repeat
     if run_tests:
         tests = run_regression_tests(timeout=timeout)
         result["checks"]["regressionTests"] = [
@@ -185,11 +198,11 @@ async def gate_candidate(
         result["reasons"].append("候选与当前生效版本相同，无需晋升")
         return result
 
-    base_score, base_detail = await evaluate_prompt(baseline_genome, judge, cases)
+    base_score, base_detail = await evaluate_prompt(baseline_genome, judge, cases, repeat=repeat)
     if candidate_eval is not None:
         cand_score, cand_detail = candidate_eval
     else:
-        cand_score, cand_detail = await evaluate_prompt(genome, judge, cases)
+        cand_score, cand_detail = await evaluate_prompt(genome, judge, cases, repeat=repeat)
     result["baseline"] = {"genome": baseline_genome, "score": base_score, "detail": _compact_detail(base_detail)}
     result["candidate"] = {"genome": dict(genome), "score": cand_score, "detail": _compact_detail(cand_detail)}
 
@@ -359,15 +372,19 @@ async def run_loop(
             "请改用带 pytest 的解释器（如 D:/Program/Python/python）运行 self_improve.py"
         )
 
-    cases = prompt_ga.load_cases()
+    cases, holdout_cases = prompt_ga.split_cases(prompt_ga.load_cases())
     cfg = prompt_ga.GAConfig(population=pop, generations=gen, judge=judge, seed=seed)
     ga_progress.init(
-        {"judge": judge, "pop": pop, "gen": gen, "seed": seed, "cases": len(cases)},
+        {"judge": judge, "pop": pop, "gen": gen, "seed": seed,
+         "cases": len(cases), "holdout": len(holdout_cases)},
         phase="evolving", phase_label="GA 进化中",
     )
     ga_progress.update(
         progress={"estimatedCalls": (pop * gen + 1) * len(cases), "pct": 1},
-        log_text=f"启动闭环：judge={judge} pop={pop} gen={gen}，评估集 {len(cases)} 题",
+        log_text=(
+            f"启动闭环：judge={judge} pop={pop} gen={gen}，"
+            f"训练集 {len(cases)} 题 + 留出集 {len(holdout_cases)} 题（留出题只用于门禁）"
+        ),
     )
 
     history: list[dict[str, Any]] = []
@@ -403,10 +420,10 @@ async def run_loop(
         force=True,
     )
 
+    # 门禁只看留出集：候选与基线都重新跑，避免"训练集分数当门禁分"的自己给自己判卷
     gate = await gate_candidate(
         genome, judge=judge, min_delta=min_delta, allow_mock=allow_mock,
-        cases=cases, run_tests=run_tests, timeout=timeout,
-        candidate_eval=(best.get("fitness", -1.0), best.get("detail") or {}),
+        cases=holdout_cases, run_tests=run_tests, timeout=timeout,
     )
 
     entry: dict[str, Any] | None = None
@@ -421,7 +438,14 @@ async def run_loop(
         "baseline": result.get("baseline"),
         "best": {k: best.get(k) for k in ("genome", "fitness", "fingerprint")},
         "stats": result.get("stats"),
-        "gate": {"passed": gate["passed"], "reasons": gate["reasons"]},
+        "splits": {"train": len(cases), "holdout": len(holdout_cases)},
+        "gate": {
+            "passed": gate["passed"], "reasons": gate["reasons"],
+            "checks": gate.get("checks"),
+            "trainScore": best.get("fitness"),
+            "holdoutCandidate": (gate.get("candidate") or {}).get("score"),
+            "holdoutBaseline": (gate.get("baseline") or {}).get("score"),
+        },
         "promotedVersion": entry["version"] if entry else None,
     }
     path = _save_loop_record(record)
@@ -478,9 +502,10 @@ async def promote_run(
     path, result = _resolve_run_best(run_dir)
     best = result.get("best") if isinstance(result, dict) else None
     genome = (best or {}).get("genome")
+    _, holdout_cases = prompt_ga.split_cases(prompt_ga.load_cases())
     gate = await gate_candidate(
         genome, judge=judge, min_delta=min_delta, allow_mock=allow_mock,
-        run_tests=run_tests, timeout=timeout,
+        cases=holdout_cases, run_tests=run_tests, timeout=timeout,
     )
     entry: dict[str, Any] | None = None
     if gate["passed"]:
@@ -527,7 +552,7 @@ def format_status() -> str:
 
 def _add_gate_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--judge", choices=["mock", "rule", "llm"], default="rule", help="评估判分方式（晋升建议 rule）")
-    p.add_argument("--min-delta", type=float, default=0.01, help="候选相对当前版本的最小提升幅度")
+    p.add_argument("--min-delta", type=float, default=0.02, help="候选相对当前版本的最小提升幅度（留出集单题粒度约 0.01~0.03，低于 0.02 不可靠）")
     p.add_argument("--allow-mock", action="store_true", help="允许用 mock 模拟分数做演示晋升")
     p.add_argument("--skip-tests", action="store_true", help="跳过回归测试门禁（仅调试用）")
     p.add_argument("--test-timeout", type=int, default=300, help="单个回归测试的超时秒数")

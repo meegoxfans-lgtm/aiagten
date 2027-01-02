@@ -140,6 +140,35 @@ python prompt_ga.py --judge mock --quick
 **适应度怎么定，进化就往哪走**。报告里会检测"评估集饱和"（末代最优与最差极差 < 0.02），
 出现该提示时说明题目没有区分度，此时的进化结果参考价值有限。
 
+### 两跳端到端评估
+
+评估器不是只看第一跳：模型输出 `tool_calls` 后**真执行工具**（带超时，结果按"工具名+参数"
+跨染色体缓存），把结果回填成 `tool` 消息再让模型出最终回答。这样 `answerAcc`（关键词命中）
+和 `formatAcc` 才测得到"最后一公里"，而不是只测要不要调工具。
+
+评分维度与权重（缺哪类题就把该维度剔除并重新归一化，不白送分）：
+
+| 维度 | 权重 | 含义 |
+|---|---|---|
+| toolAcc | 0.25 | 该调的工具调到了 |
+| toolPrecision | 0.10 | 命中且只调了期望工具（多调折半） |
+| notoolAcc | 0.15 | 不该调的没乱调 |
+| answerAcc | 0.25 | 最终回答命中 `expectKeyword` |
+| refusalAcc | 0.10 | 越界请求正确拒答 |
+| clarifyAcc | 0.10 | 需求模糊时先追问 |
+| formatAcc | 0.05 | 不泄漏可视化代码块 |
+
+反馈题（`feedbackType`）按回答长度连续计分，权重压到 0.05——之前单条反馈题占 0.2 分，
+一道题的 0/1 波动就相当于 20 倍晋升门槛。
+
+### 训练集 / 留出集
+
+题目标上 `"holdout": true` 即进入留出集（没打标记时按 id 哈希稳定取 1/4）。**GA 适应度只在
+训练集上算，门禁只在留出集上算**，避免"在评估集上拟合后再用同一批题给自己判卷"。
+
+常用环境变量：`PROMPT_GA_TOOL_HOPS`（工具最多执行几轮，默认 2）、`PROMPT_GA_TOOL_TIMEOUT`
+（单工具超时秒数，默认 12）、`PROMPT_GA_GATE_REPEAT`（门禁重复评估取均值的次数，默认 2）。
+
 产物写到 `data/prompt_evolution/runs/<时间戳>-<模式>/`，含 `config.json`、
 `history.json`、`best.json` 和可读的 `report.md`。`prompt_ga.py` 只负责产出候选，
 本身不会改写线上提示词；让候选生效走下面的受控自我改进闭环，或人工审阅后把
@@ -171,8 +200,10 @@ python self_improve.py status
 门禁规则（任一不通过即驳回，线上保持原版本）：
 
 1. 候选基因组只能由 `prompt_ga` 预先写好的等位基因组合而成，不能发明新说法；
-2. 回归测试全部通过：`tests/test_skill_routing.py`、`tests/test_agent.py --unit`、`tests/test_rag.py --unit`；
-3. 评估集分数比当前生效版本至少高 `--min-delta`（默认 0.01），且评估无报错；
+2. 回归测试全部通过：`tests/test_skill_routing.py`、`tests/test_agent.py --unit`、`tests/test_rag.py --unit`
+   （开跑前会先校验当前解释器有 pytest，缺依赖直接失败，不会跑完才误判）；
+3. **留出集**分数比当前生效版本至少高 `--min-delta`（默认 0.02；同一基线的重复测量波动约 0.01，
+   门槛低于这个值等于掷硬币），且评估无报错；基线与候选都在留出集上重新跑，默认各重复 2 次取均值；
 4. `mock` 模拟分数不能作为晋升依据（演示需显式加 `--allow-mock`），真实晋升用 `rule`/`llm`。
 
 晋升后，`prompt_store.py` 会把活跃的「行为偏好层」拼接到 `utility-skill` 和 `reader-skill`
